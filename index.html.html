@@ -1,0 +1,2727 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Complaints Portal — Stock Transfer Issue Management</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'sans-serif'],
+          },
+          colors: {
+            coral: {
+              DEFAULT: '#FF6F61',
+              hover: '#F25A4B',
+              soft: '#FFF1EF',
+            },
+            tatablue: {
+              DEFAULT: '#486AAE',
+              hover: '#3B5894',
+              soft: '#EEF3FC',
+            },
+            health: {
+              DEFAULT: '#10B190',
+              dark: '#208376',
+              soft: '#E8FAF5',
+            },
+          },
+        },
+      },
+    };
+  </script>
+  <style>
+    body {
+      font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background-color: #F8FAFC;
+      color: #0F172A;
+    }
+    /* Custom subtle scrollbars */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #F1F5F9;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #CBD5E1;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #94A3B8;
+    }
+  </style>
+</head>
+<body class="min-h-screen bg-[#F8FAFC] text-slate-900 antialiased selection:bg-[#FF6F61]/20 selection:text-[#0F172A]">
+  <div id="app" class="min-h-screen flex flex-col"></div>
+
+  <script>
+    // =========================================================================
+    // 1. SUPABASE CONFIGURATION, CLIENT & SCHEMA CONSTANTS
+    // =========================================================================
+    const SUPABASE_CONFIG = {
+      url:
+        (typeof window !== 'undefined' && window.__ENV__ && window.__ENV__.VITE_SUPABASE_URL) ||
+        (typeof window !== 'undefined' && window.process && window.process.env && window.process.env.VITE_SUPABASE_URL) ||
+        'https://yuzjwmthsrowtjnnpzug.supabase.co',
+      anonKey:
+        (typeof window !== 'undefined' && window.__ENV__ && window.__ENV__.VITE_SUPABASE_ANON_KEY) ||
+        (typeof window !== 'undefined' && window.process && window.process.env && window.process.env.VITE_SUPABASE_ANON_KEY) ||
+        'sb_publishable_kiDlGSQd-FpXbDGPqMEUdw_s-EG7Zos',
+      videoBucket: 'complaint-videos',
+      imageBucket: 'complaint-images',
+      maxVideoBytes: 100 * 1024 * 1024,
+      maxImageBytes: 10 * 1024 * 1024,
+    };
+
+    const ROLES = ['Operations', 'Complaints Team', 'Central Operations', 'Admin'];
+
+    const FALLBACK_NODE_TYPES = [
+      'Retail store',
+      'DocPharma DS',
+      'Zipee DS',
+      'Warehouse',
+      'BB DS',
+    ];
+
+    const FALLBACK_ISSUE_TYPES = [
+      'Shortage',
+      'Damage',
+      'Expired',
+      'Excess',
+      'Wrong QR code',
+      'System mismatch',
+    ];
+
+    function createSupabaseClientSafe() {
+      try {
+        if (!SUPABASE_CONFIG.url || !SUPABASE_CONFIG.anonKey) {
+          return {
+            client: null,
+            configError:
+              'Missing Supabase configuration. Please set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
+          };
+        }
+        if (!window.supabase || typeof window.supabase.createClient !== 'function') {
+          return {
+            client: null,
+            configError: 'Supabase browser SDK failed to load. Check your network connection.',
+          };
+        }
+        const client = window.supabase.createClient(SUPABASE_CONFIG.url, SUPABASE_CONFIG.anonKey, {
+          auth: {
+            persistSession: true,
+            autoRefreshToken: true,
+            detectSessionInUrl: true,
+          },
+        });
+        return { client, configError: null };
+      } catch (err) {
+        return {
+          client: null,
+          configError: `Failed to initialize Supabase client: ${err.message || err}`,
+        };
+      }
+    }
+
+    const { client: supabaseClient, configError: supabaseConfigError } = createSupabaseClientSafe();
+
+    function isValid1mgEmail(email) {
+      return typeof email === 'string' && email.trim().toLowerCase().endsWith('@1mg.com');
+    }
+
+    function formatDateTime(isoString) {
+      if (!isoString) return '—';
+      const d = new Date(isoString);
+      if (isNaN(d.getTime())) return isoString;
+      return d.toLocaleString('en-IN', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    }
+
+    function formatShortDate(isoString) {
+      if (!isoString) return '—';
+      const d = new Date(isoString);
+      if (isNaN(d.getTime())) return isoString;
+      return d.toLocaleDateString('en-IN', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      });
+    }
+
+    // =========================================================================
+    // 2. APPLICATION STATE & NORMALIZERS
+    // =========================================================================
+    const state = {
+      configError: supabaseConfigError,
+      isLoading: false,
+      isMutating: false,
+      errorBanner: null,
+
+      // Auth & Access Mapping state
+      authChecked: false,
+      authUser: null,
+      accessMapping: null, // Active row from user_access_mappings
+      accessPendingMapping: false,
+      authError: '',
+      authInfo: '',
+      authSigningIn: false,
+
+      // Active view/role/facility state
+      activeRole: 'Operations',
+      activeFacility: '',
+      roleDropdownOpen: false,
+
+      // Reference & DB records
+      nodeTypes: [...FALLBACK_NODE_TYPES], // [{ id, name }]
+      facilities: [], // [{ id, facility_code, facility_name, city, node_type_id, node_type_name }]
+      issueTypes: [...FALLBACK_ISSUE_TYPES], // [{ id, name }]
+      userMappings: [], // Rows from user_access_mappings
+      tickets: [], // Normalized complaints joined with nodes & activity logs
+
+      // UI selections & filters
+      opsFilterTab: 'all', // 'all' | 'action_needed' | 'raised_by_me' | 'closed'
+      selectedTicketId: null,
+      newComplaintModalOpen: false,
+      editingTicketId: null,
+      selectedVideoFile: null,
+      selectedImageFile: null,
+
+      // Shared filters for Complaints Team & Central Operations
+      centralNodeType: 'ALL',
+      centralFacilityCode: 'ALL',
+      centralDateFrom: '',
+      centralDateTo: '',
+
+      // Admin CSV & form states
+      csvPreviewRows: [],
+      csvFileName: '',
+      newMappingName: '',
+      newMappingEmail: '',
+      newMappingRole: 'Operations',
+      newMappingFacilities: [],
+      newNodeTypeInput: '',
+      newFacCodeInput: '',
+      newFacNameInput: '',
+      newFacTypeInput: 'Retail store',
+      newFacCityInput: '',
+      newIssueTypeInput: '',
+
+      // Toast notification
+      toast: null,
+    };
+
+    let toastTimer = null;
+    function showToast(message, type = 'info') {
+      state.toast = { message, type };
+      if (toastTimer) clearTimeout(toastTimer);
+      render();
+      toastTimer = setTimeout(() => {
+        state.toast = null;
+        render();
+      }, 3800);
+    }
+
+    function setErrorBanner(msg) {
+      state.errorBanner = msg || null;
+      render();
+    }
+
+    function getNodeTypeNames() {
+      const names = state.nodeTypes
+        .map((nt) => (typeof nt === 'string' ? nt : nt.name))
+        .filter(Boolean);
+      return names.length > 0 ? names : FALLBACK_NODE_TYPES;
+    }
+
+    function getIssueTypeNames() {
+      const names = state.issueTypes
+        .map((it) => (typeof it === 'string' ? it : it.name))
+        .filter(Boolean);
+      return names.length > 0 ? names : FALLBACK_ISSUE_TYPES;
+    }
+
+    function getFacilityInfo(code) {
+      const found = state.facilities.find((f) => f.facility_code === code);
+      if (found) {
+        return {
+          id: found.id,
+          code: found.facility_code,
+          name: found.facility_name,
+          type: found.node_type_name || 'Node',
+          city: found.city || '',
+        };
+      }
+      return { id: null, code: code || '—', name: code || '—', type: 'Node', city: '' };
+    }
+
+    function getFacilityById(nodeId) {
+      return state.facilities.find((f) => f.id === nodeId) || null;
+    }
+
+    function getUserRoles() {
+      if (!state.accessMapping || !Array.isArray(state.accessMapping.roles)) return [];
+      return state.accessMapping.roles.filter((r) => ROLES.includes(r));
+    }
+
+    function getMappedFacilityCodes() {
+      if (!state.accessMapping || !Array.isArray(state.accessMapping.facility_codes)) return [];
+      return state.accessMapping.facility_codes.filter(Boolean);
+    }
+
+    function getActorEmail() {
+      return (
+        state.authUser?.email ||
+        state.accessMapping?.email ||
+        'unknown@1mg.com'
+      );
+    }
+
+    /**
+     * Normalizes a raw row from `complaints` joined with `nodes`, `node_types`, and `complaint_activity_logs`
+     * into a unified ticket shape used across all views.
+     */
+    function normalizeComplaintRow(row, logsByComplaintId = {}) {
+      const srcNode = getFacilityById(row.source_node_id) || {
+        facility_code: row.source_facility_code || 'SRC-NODE',
+        facility_name: row.source_facility_code || 'Source Node',
+        node_type_name: row.source_node_type || 'Node',
+      };
+      const dstNode = getFacilityById(row.destination_node_id) || {
+        facility_code: row.destination_facility_code || 'DST-NODE',
+        facility_name: row.destination_facility_code || 'Destination Node',
+        node_type_name: row.destination_node_type || 'Node',
+      };
+      const hitNodeObj = getFacilityById(row.hit_taking_node_id);
+      const confNodeObj = getFacilityById(row.closure_confirmation_node_id);
+
+      const rawLogs = logsByComplaintId[row.id] || [];
+      const history = rawLogs.map((log) => ({
+        id: log.id,
+        timestamp: log.created_at,
+        actor: `${log.actor_email} (${log.actor_role})`,
+        action: log.action_type,
+        fromStatus: log.from_status,
+        toStatus: log.to_status,
+        detail: log.comment || '',
+      }));
+
+      const imageList = Array.isArray(row.image_storage_paths)
+        ? row.image_storage_paths.filter(Boolean)
+        : row.image_storage_path
+        ? [row.image_storage_path]
+        : [];
+
+      return {
+        id: row.id,
+        ticketCode: row.ticket_code,
+        consignmentNumber: row.consignment_number,
+        prNumber: row.pr_number,
+        raisedByEmail: row.raised_by_email,
+        raisedByFacility: row.raised_by_facility_code,
+        sourceNodeId: row.source_node_id,
+        sourceNodeType: srcNode.node_type_name || 'Node',
+        sourceFacilityCode: srcNode.facility_code,
+        destinationNodeId: row.destination_node_id,
+        destinationNodeType: dstNode.node_type_name || 'Node',
+        destinationFacilityCode: dstNode.facility_code,
+        issueTypes: Array.isArray(row.issue_types) ? row.issue_types : [],
+        skuNotes: row.sku_notes || '',
+        videoStoragePath: row.video_storage_path || '',
+        imageStoragePaths: imageList,
+        status: row.status || 'Open',
+        verdict: row.verdict || null,
+        hitTakingNodeSide: row.hit_taking_node_side || null,
+        hitTakingNodeId: row.hit_taking_node_id || null,
+        hitTakingNodeCode: hitNodeObj ? hitNodeObj.facility_code : null,
+        verdictInstruction: row.verdict_instruction || '',
+        verdictAt: row.verdict_at || null,
+        actionDoneAt: row.action_done_at || null,
+        closureConfirmationNodeId: row.closure_confirmation_node_id || null,
+        closureConfirmationNodeCode: confNodeObj ? confNodeObj.facility_code : null,
+        rejectionReason: row.rejection_reason || '',
+        additionalDetailsRequest: row.additional_details_request || '',
+        closedAt: row.closed_at || null,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        history,
+      };
+    }
+
+    /**
+     * Calculates closure ageing days from verdict_at once a verdict is assigned.
+     */
+    function getAgeingDays(ticket) {
+      if (!ticket.verdict || !ticket.verdictAt) return null;
+      const start = new Date(ticket.verdictAt).getTime();
+      const end =
+        ticket.status === 'Closed' && ticket.closedAt
+          ? new Date(ticket.closedAt).getTime()
+          : Date.now();
+      if (isNaN(start) || isNaN(end)) return 0;
+      const diffDays = Math.floor((end - start) / (1000 * 60 * 60 * 24));
+      return Math.max(0, diffDays);
+    }
+
+    function isOpenOver30Days(ticket) {
+      if (ticket.status === 'Closed') return false;
+      const ageing = getAgeingDays(ticket);
+      return ageing !== null && ageing > 30;
+    }
+
+    /**
+     * Resolves hit-taking node & opposite node based on verdict:
+     * - Accept PR -> Source node takes hit; Destination node confirms/rejects closure.
+     * - Cancel PR -> Destination node takes hit; Source node confirms/rejects closure.
+     */
+    function getWorkflowNodes(ticket) {
+      if (ticket.verdict === 'Accept PR') {
+        const hitCode = ticket.hitTakingNodeCode || ticket.sourceFacilityCode;
+        const oppCode = ticket.closureConfirmationNodeCode || ticket.destinationFacilityCode;
+        return {
+          hitSide: 'Source',
+          hitNodeId: ticket.hitTakingNodeId || ticket.sourceNodeId,
+          hitNode: hitCode,
+          oppositeNodeId: ticket.closureConfirmationNodeId || ticket.destinationNodeId,
+          oppositeNode: oppCode,
+          verdictInstruction:
+            ticket.verdictInstruction ||
+            `Accept PR → Action required at Source Node (${hitCode}). Opposite confirmation at Destination (${oppCode}).`,
+        };
+      }
+      if (ticket.verdict === 'Cancel PR') {
+        const hitCode = ticket.hitTakingNodeCode || ticket.destinationFacilityCode;
+        const oppCode = ticket.closureConfirmationNodeCode || ticket.sourceFacilityCode;
+        return {
+          hitSide: 'Destination',
+          hitNodeId: ticket.hitTakingNodeId || ticket.destinationNodeId,
+          hitNode: hitCode,
+          oppositeNodeId: ticket.closureConfirmationNodeId || ticket.sourceNodeId,
+          oppositeNode: oppCode,
+          verdictInstruction:
+            ticket.verdictInstruction ||
+            `Cancel PR → Action required at Destination Node (${hitCode}). Opposite confirmation at Source (${oppCode}).`,
+        };
+      }
+      return {
+        hitSide: null,
+        hitNodeId: null,
+        hitNode: null,
+        oppositeNodeId: null,
+        oppositeNode: null,
+        verdictInstruction: 'Awaiting Complaints Team verdict (Accept PR or Cancel PR).',
+      };
+    }
+
+    /**
+     * Operations can edit or delete a ticket ONLY while no verdict has been assigned.
+     */
+    function canOperationsModify(ticket) {
+      return !ticket.verdict && ticket.status !== 'Closed';
+    }
+
+    // =========================================================================
+    // 3. SUPABASE AUTH, ACCESS MAPPING & DATA LOADING
+    // =========================================================================
+    async function checkAuthAndMapping() {
+      if (!supabaseClient) {
+        state.authChecked = true;
+        render();
+        return;
+      }
+
+      state.isLoading = true;
+      state.errorBanner = null;
+      render();
+
+      try {
+        const {
+          data: { session },
+          error: sessionError,
+        } = await supabaseClient.auth.getSession();
+
+        if (sessionError) {
+          throw new Error(`Session check failed: ${sessionError.message}`);
+        }
+
+        const user = session?.user || null;
+        state.authUser = user;
+
+        if (!user || !user.email) {
+          state.accessMapping = null;
+          state.accessPendingMapping = false;
+          state.tickets = [];
+          state.authChecked = true;
+          state.isLoading = false;
+          render();
+          return;
+        }
+
+        if (!isValid1mgEmail(user.email)) {
+          await supabaseClient.auth.signOut();
+          state.authUser = null;
+          state.accessMapping = null;
+          state.accessPendingMapping = false;
+          state.authError = 'Only @1mg.com email addresses are allowed to access Complaints Portal.';
+          state.authChecked = true;
+          state.isLoading = false;
+          render();
+          return;
+        }
+
+        await loadAccessMappingForUser(user.email);
+        await loadAllPortalData();
+      } catch (err) {
+        console.error(err);
+        state.errorBanner = err.message || 'Unable to verify session or portal data.';
+      } finally {
+        state.authChecked = true;
+        state.isLoading = false;
+        render();
+      }
+    }
+
+    async function loadAccessMappingForUser(email) {
+      const normalizedEmail = email.trim().toLowerCase();
+      const { data, error } = await supabaseClient
+        .from('user_access_mappings')
+        .select('*')
+        .ilike('email', normalizedEmail)
+        .eq('is_active', true)
+        .maybeSingle();
+
+      if (error) {
+        throw new Error(`Failed to fetch user access mapping: ${error.message}`);
+      }
+
+      if (!data || !Array.isArray(data.roles) || data.roles.length === 0) {
+        state.accessMapping = null;
+        state.accessPendingMapping = true;
+        return;
+      }
+
+      state.accessMapping = data;
+      state.accessPendingMapping = false;
+
+      if (!data.roles.includes(state.activeRole)) {
+        state.activeRole = data.roles[0];
+      }
+
+      const mappedFacs = Array.isArray(data.facility_codes) ? data.facility_codes.filter(Boolean) : [];
+      if (mappedFacs.length > 0 && !mappedFacs.includes(state.activeFacility)) {
+        state.activeFacility = mappedFacs[0];
+      }
+    }
+
+    async function loadAllPortalData() {
+      if (!supabaseClient) return;
+
+      const [
+        { data: nodeTypesData, error: ntErr },
+        { data: nodesData, error: nErr },
+        { data: issueTypesData, error: itErr },
+        { data: complaintsData, error: cErr },
+        { data: logsData, error: lErr },
+      ] = await Promise.all([
+        supabaseClient.from('node_types').select('*').eq('is_active', true).order('name', { ascending: true }),
+        supabaseClient.from('nodes').select('*').eq('is_active', true).order('facility_code', { ascending: true }),
+        supabaseClient.from('issue_types').select('*').eq('is_active', true).order('name', { ascending: true }),
+        supabaseClient
+          .from('complaints')
+          .select('*')
+          .eq('is_deleted', false)
+          .order('created_at', { ascending: false }),
+        supabaseClient
+          .from('complaint_activity_logs')
+          .select('*')
+          .order('created_at', { ascending: true }),
+      ]);
+
+      if (ntErr) throw new Error(`Failed to load node types: ${ntErr.message}`);
+      if (nErr) throw new Error(`Failed to load facilities/nodes: ${nErr.message}`);
+      if (itErr) throw new Error(`Failed to load issue types: ${itErr.message}`);
+      if (cErr) throw new Error(`Failed to load complaints: ${cErr.message}`);
+      if (lErr) throw new Error(`Failed to load activity logs: ${lErr.message}`);
+
+      state.nodeTypes = nodeTypesData && nodeTypesData.length > 0 ? nodeTypesData : FALLBACK_NODE_TYPES;
+
+      const typeMap = {};
+      (nodeTypesData || []).forEach((nt) => {
+        typeMap[nt.id] = nt.name;
+      });
+
+      state.facilities = (nodesData || []).map((n) => ({
+        ...n,
+        node_type_name: typeMap[n.node_type_id] || 'Node',
+      }));
+
+      if (!state.activeFacility && state.facilities.length > 0) {
+        const mappedFacs = getMappedFacilityCodes();
+        state.activeFacility = mappedFacs[0] || state.facilities[0].facility_code;
+      }
+
+      if (state.newMappingFacilities.length === 0 && state.facilities.length > 0) {
+        state.newMappingFacilities = [state.facilities[0].facility_code];
+      }
+
+      state.issueTypes =
+        issueTypesData && issueTypesData.length > 0 ? issueTypesData : FALLBACK_ISSUE_TYPES;
+
+      const logsByComplaintId = {};
+      (logsData || []).forEach((log) => {
+        if (!logsByComplaintId[log.complaint_id]) {
+          logsByComplaintId[log.complaint_id] = [];
+        }
+        logsByComplaintId[log.complaint_id].push(log);
+      });
+
+      state.tickets = (complaintsData || []).map((row) =>
+        normalizeComplaintRow(row, logsByComplaintId)
+      );
+
+      // Load user_access_mappings list if user has Admin role
+      if (getUserRoles().includes('Admin')) {
+        await loadAdminUserMappings();
+      }
+    }
+
+    async function loadAdminUserMappings() {
+      if (!supabaseClient) return;
+      const { data, error } = await supabaseClient
+        .from('user_access_mappings')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (error) {
+        showToast(`Could not load user mappings: ${error.message}`, 'error');
+        return;
+      }
+      state.userMappings = data || [];
+    }
+
+    async function handleGoogleSignIn() {
+      if (!supabaseClient) {
+        state.authError = state.configError || 'Supabase client not configured.';
+        render();
+        return;
+      }
+
+      state.authError = '';
+      state.authInfo = '';
+      state.authSigningIn = true;
+      render();
+
+      try {
+        const { error } = await supabaseClient.auth.signInWithOAuth({
+          provider: 'google',
+          options: {
+            redirectTo: window.location.origin,
+          },
+        });
+        if (error) {
+          throw new Error(error.message);
+        }
+      } catch (err) {
+        state.authError = `Google sign-in failed: ${err.message || err}`;
+        state.authSigningIn = false;
+        render();
+      }
+    }
+
+    async function handleSignOut() {
+      if (!supabaseClient) return;
+      try {
+        await supabaseClient.auth.signOut();
+        state.authUser = null;
+        state.accessMapping = null;
+        state.accessPendingMapping = false;
+        state.tickets = [];
+        state.selectedTicketId = null;
+        state.authSigningIn = false;
+        state.authInfo = 'Signed out cleanly.';
+        render();
+      } catch (err) {
+        showToast(`Sign out error: ${err.message}`, 'error');
+      }
+    }
+
+    // =========================================================================
+    // 4. SUPABASE STORAGE UPLOADS & ACTIVITY LOGGING
+    // =========================================================================
+    // 7. GOOGLE LOGIN & ACCESS PENDING SCREENS
+    // =========================================================================
+    function renderGoogleLoginScreen() {
+      return `
+        <div class="flex-1 flex items-center justify-center px-4 py-12">
+          <div class="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-7 sm:p-8 shadow-sm space-y-6">
+            <div class="flex items-center gap-3">
+              <div class="w-11 h-11 rounded-xl bg-[#FF6F61] flex items-center justify-center text-white shadow-xs shrink-0">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
+                </svg>
+              </div>
+              <div>
+                <h1 class="text-xl font-bold text-slate-900">Complaints Portal</h1>
+                <p class="text-xs text-slate-500">Sign in with your @1mg.com Google account</p>
+              </div>
+            </div>
+
+            ${
+              state.configError
+                ? `
+              <div class="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-medium">
+                ${escapeHtml(state.configError)}
+              </div>
+            `
+                : ''
+            }
+
+            ${
+              state.authError
+                ? `
+              <div class="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-medium">
+                ${escapeHtml(state.authError)}
+              </div>
+            `
+                : ''
+            }
+
+            ${
+              state.authInfo
+                ? `
+              <div class="p-3.5 rounded-xl bg-[#EEF3FC] border border-[#486AAE]/25 text-xs text-[#3B5894] font-medium">
+                ${escapeHtml(state.authInfo)}
+              </div>
+            `
+                : ''
+            }
+
+            <button type="button" data-action="google-sign-in" ${state.authSigningIn ? 'disabled' : ''}
+              class="w-full py-2.5 px-4 rounded-xl text-sm font-semibold bg-[#FF6F61] hover:bg-[#F25A4B] disabled:opacity-60 text-white inline-flex items-center justify-center gap-2.5 transition cursor-pointer">
+              <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81Z" />
+              </svg>
+              <span>${state.authSigningIn ? 'Redirecting to Google...' : 'Continue with Google'}</span>
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderAccessPendingScreen() {
+      const email = state.authUser?.email || '@1mg.com user';
+      return `
+        <div class="flex-1 flex items-center justify-center px-4 py-12">
+          <div class="bg-white border border-[#E2E8F0] rounded-2xl max-w-md w-full p-7 sm:p-8 shadow-sm space-y-6">
+            <div class="flex items-center gap-3">
+              <div class="w-11 h-11 rounded-xl bg-[#FF6F61] flex items-center justify-center text-white shadow-xs shrink-0">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
+                </svg>
+              </div>
+              <div>
+                <h1 class="text-xl font-bold text-slate-900">Complaints Portal</h1>
+                <p class="text-xs text-slate-500">@1mg.com One-Time OTP Sign-In</p>
+              </div>
+            </div>
+
+            ${
+              state.configError
+                ? `
+              <div class="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-medium">
+                ${escapeHtml(state.configError)}
+              </div>
+            `
+                : ''
+            }
+
+            ${
+              state.authError
+                ? `
+              <div class="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-medium">
+                ${escapeHtml(state.authError)}
+              </div>
+            `
+                : ''
+            }
+
+            ${
+              state.authInfo
+                ? `
+              <div class="p-3.5 rounded-xl bg-[#EEF3FC] border border-[#486AAE]/25 text-xs text-[#3B5894] font-medium">
+                ${escapeHtml(state.authInfo)}
+              </div>
+            `
+                : ''
+            }
+
+            <div class="space-y-4">
+              <div>
+                <label for="otpEmailInput" class="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Corporate Email (@1mg.com only)
+                </label>
+                <input type="email" id="otpEmailInput" value="${escapeHtml(state.loginEmail)}"
+                  placeholder="name@1mg.com"
+                  class="w-full px-3.5 py-2.5 rounded-xl text-sm border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]" />
+              </div>
+
+              <button type="button" data-action="send-otp" ${state.authSending ? 'disabled' : ''}
+                class="w-full py-2.5 px-4 rounded-xl text-sm font-semibold bg-[#FF6F61] hover:bg-[#F25A4B] disabled:opacity-60 text-white transition cursor-pointer">
+                ${state.authSending ? 'Sending One-Time OTP...' : state.otpSent ? 'Resend One-Time OTP' : 'Send One-Time OTP'}
+              </button>
+
+              ${
+                state.otpSent
+                  ? `
+                <div class="pt-3 border-t border-slate-100 space-y-3">
+                  <div>
+                    <label for="otpCodeInput" class="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Enter One-Time OTP Code
+                    </label>
+                    <input type="text" id="otpCodeInput" value="${escapeHtml(state.otpCode)}"
+                      placeholder="6-digit OTP code"
+                      class="w-full px-3.5 py-2.5 rounded-xl text-sm tracking-widest border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]" />
+                  </div>
+                  <button type="button" data-action="verify-otp" ${state.authVerifying ? 'disabled' : ''}
+                    class="w-full py-2.5 px-4 rounded-xl text-sm font-semibold bg-[#486AAE] hover:bg-[#3B5894] disabled:opacity-60 text-white transition cursor-pointer">
+                    ${state.authVerifying ? 'Verifying OTP...' : 'Verify OTP & Enter Portal'}
+                  </button>
+                </div>
+              `
+                  : ''
+              }
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderAccessPendingScreen() {
+      const email = state.authUser?.email || state.loginEmail || '@1mg.com user';
+      return `
+        <div class="max-w-2xl mx-auto my-12 px-4">
+          <div class="bg-white border border-[#E2E8F0] rounded-2xl p-8 text-center shadow-xs">
+            <div class="w-14 h-14 rounded-2xl bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center mx-auto mb-4">
+              <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01M5.07 19h13.86c1.54 0 2.5-1.67 1.73-3L13.73 4c-.77-1.33-2.69-1.33-3.46 0L3.34 16c-.77 1.33.19 3 1.73 3z" />
+              </svg>
+            </div>
+            <span class="inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 mb-3">
+              Access Pending Admin Mapping
+            </span>
+            <h2 class="text-xl font-bold text-slate-900 mb-2">Signed In as ${escapeHtml(email)}, Role Mapping Pending</h2>
+            <p class="text-sm text-slate-600 leading-relaxed mb-6">
+              Your <code class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-800 text-xs">@1mg.com</code> account is authenticated, but no active role or facility mapping was found in <code class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-800 text-xs">user_access_mappings</code>. Please ask an Admin to assign your role and facility access.
+            </p>
+            <div class="flex flex-wrap items-center justify-center gap-3">
+              <button type="button" data-action="refresh-mapping"
+                class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-[#486AAE] hover:bg-[#3B5894] text-white transition cursor-pointer">
+                Recheck Mapping
+              </button>
+              <button type="button" data-action="sign-out"
+                class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 transition cursor-pointer">
+                Sign Out
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 8. TOP HEADER & ROLE SWITCHER
+    // =========================================================================
+    function renderTopHeader() {
+      const assignedRoles = getUserRoles();
+      const availableRoles = assignedRoles.length > 0 ? assignedRoles : ROLES;
+      const mappedFacilities = getMappedFacilityCodes();
+      const facilityOptions =
+        mappedFacilities.length > 0
+          ? mappedFacilities
+          : state.facilities.map((f) => f.facility_code);
+
+      return `
+        <header class="sticky top-0 z-30 bg-white border-b border-[#E2E8F0] shadow-2xs">
+          <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex flex-wrap items-center justify-between gap-3 py-3">
+              <div class="flex items-center gap-3">
+                <div class="w-10 h-10 rounded-xl bg-[#FF6F61] flex items-center justify-center text-white shadow-xs shrink-0">
+                  <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
+                  </svg>
+                </div>
+                <div>
+                  <div class="flex items-center gap-2">
+                    <h1 class="text-lg sm:text-xl font-bold tracking-tight text-slate-900">Complaints Portal</h1>
+                    <span class="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#E8FAF5] text-[#208376] border border-[#10B190]/25">
+                      Supabase Connected
+                    </span>
+                  </div>
+                  <p class="text-xs text-slate-500">${escapeHtml(getActorEmail())}</p>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2.5 sm:gap-3">
+                ${
+                  state.activeRole === 'Operations' && !state.accessPendingMapping && facilityOptions.length > 0
+                    ? `
+                  <div class="flex items-center gap-1.5 bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl px-2.5 py-1.5">
+                    <label for="facilitySwitcher" class="text-xs font-medium text-slate-500">Facility:</label>
+                    <select id="facilitySwitcher" data-action="switch-facility"
+                      class="bg-transparent text-xs sm:text-sm font-semibold text-slate-800 focus:outline-none cursor-pointer pr-1">
+                      ${facilityOptions
+                        .map((code) => {
+                          const fac = getFacilityInfo(code);
+                          return `<option value="${escapeHtml(code)}" ${state.activeFacility === code ? 'selected' : ''}>${escapeHtml(code)} (${escapeHtml(fac.type)})</option>`;
+                        })
+                        .join('')}
+                    </select>
+                  </div>
+                `
+                    : ''
+                }
+
+                <div class="relative">
+                  <button type="button" data-action="toggle-role-dropdown"
+                    class="inline-flex items-center gap-2 px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold border transition cursor-pointer ${
+                      state.accessPendingMapping
+                        ? 'bg-amber-50 text-amber-800 border-amber-300'
+                        : 'bg-white text-slate-800 border-[#E2E8F0] hover:border-[#486AAE]'
+                    }">
+                    <span class="w-2 h-2 rounded-full ${state.accessPendingMapping ? 'bg-amber-500' : 'bg-[#10B190]'}"></span>
+                    <span>Role: <strong class="text-[#486AAE]">${state.accessPendingMapping ? 'Pending Mapping' : escapeHtml(state.activeRole)}</strong></span>
+                    <svg class="w-4 h-4 text-slate-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+                    </svg>
+                  </button>
+
+                  ${
+                    state.roleDropdownOpen
+                      ? `
+                    <div class="absolute right-0 mt-2 w-60 bg-white rounded-2xl border border-[#E2E8F0] shadow-lg py-2 z-40">
+                      <div class="px-3.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                        Switch Mapped Role
+                      </div>
+                      ${availableRoles
+                        .map(
+                          (role) => `
+                        <button type="button" data-action="select-role" data-role="${escapeHtml(role)}"
+                          class="w-full text-left px-3.5 py-2 text-sm flex items-center justify-between hover:bg-[#F8FAFC] transition cursor-pointer ${
+                            !state.accessPendingMapping && state.activeRole === role
+                              ? 'font-semibold text-[#FF6F61] bg-[#FFF1EF]/60'
+                              : 'text-slate-700'
+                          }">
+                          <span>${escapeHtml(role)}</span>
+                          ${
+                            !state.accessPendingMapping && state.activeRole === role
+                              ? `<span class="text-xs font-bold text-[#FF6F61]">Active</span>`
+                              : ''
+                          }
+                        </button>
+                      `
+                        )
+                        .join('')}
+                    </div>
+                  `
+                      : ''
+                  }
+                </div>
+
+                <button type="button" data-action="refresh-data"
+                  class="px-3 py-2 rounded-xl text-xs font-semibold bg-[#F8FAFC] hover:bg-slate-100 text-slate-700 border border-[#E2E8F0] transition cursor-pointer">
+                  Refresh
+                </button>
+
+                <button type="button" data-action="sign-out"
+                  class="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 transition cursor-pointer">
+                  Sign Out
+                </button>
+              </div>
+            </div>
+
+            ${
+              !state.accessPendingMapping
+                ? `
+              <nav class="flex items-center gap-1.5 overflow-x-auto pb-2.5 pt-0.5" aria-label="Role Views">
+                ${availableRoles
+                  .map((role) => {
+                    const isActive = state.activeRole === role;
+                    return `
+                    <button type="button" data-action="select-role" data-role="${escapeHtml(role)}"
+                      class="px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-medium whitespace-nowrap transition cursor-pointer ${
+                        isActive
+                          ? 'bg-[#FF6F61] text-white shadow-2xs font-semibold'
+                          : 'bg-[#F8FAFC] text-slate-600 hover:text-slate-900 hover:bg-slate-100 border border-transparent'
+                      }">
+                      ${escapeHtml(role)} View
+                    </button>
+                  `;
+                  })
+                  .join('')}
+              </nav>
+            `
+                : ''
+            }
+          </div>
+        </header>
+      `;
+    }
+
+    // =========================================================================
+    // 9. EXPANDED TICKET DETAILS & ROLE VIEWS
+    // =========================================================================
+    function renderTicketExpandedPanel(t, flags = {}) {
+      const { modifiable, needsRaiserDetailsHere, isHitNodeHere, isOppositeNodeHere } = flags;
+
+      return `
+        <div class="px-4 sm:px-5 pb-5 pt-2 border-t border-[#E2E8F0] bg-[#F8FAFC]/60 space-y-4">
+          ${
+            t.additionalDetailsRequest
+              ? `
+            <div class="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs sm:text-sm text-amber-900">
+              <strong class="block mb-0.5">Complaints Team Note (Additional Details Requested):</strong>
+              ${escapeHtml(t.additionalDetailsRequest)}
+            </div>
+          `
+              : ''
+          }
+
+          ${
+            t.rejectionReason
+              ? `
+            <div class="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs sm:text-sm text-rose-900">
+              <strong class="block mb-0.5">Opposite Node Rejection Reason (Rework Required):</strong>
+              ${escapeHtml(t.rejectionReason)}
+            </div>
+          `
+              : ''
+          }
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs sm:text-sm">
+            <div class="bg-white p-3.5 rounded-xl border border-[#E2E8F0] space-y-1.5">
+              <div class="text-xs font-semibold uppercase tracking-wider text-slate-400">SKU &amp; Issue Notes</div>
+              <div><strong>Notes:</strong> ${escapeHtml(t.skuNotes || 'No notes provided.')}</div>
+              <div class="pt-1 text-xs text-slate-500">
+                <div>Raised By: ${escapeHtml(t.raisedByEmail)} (${escapeHtml(t.raisedByFacility)})</div>
+                <div>Created: ${formatDateTime(t.createdAt)}</div>
+                <div>Verdict At: ${formatDateTime(t.verdictAt)}</div>
+                ${t.closedAt ? `<div>Closed At: ${formatDateTime(t.closedAt)}</div>` : ''}
+              </div>
+            </div>
+
+            <div class="bg-white p-3.5 rounded-xl border border-[#E2E8F0] space-y-2">
+              <div class="text-xs font-semibold uppercase tracking-wider text-slate-400">Storage Proof Paths</div>
+              <div class="flex items-center justify-between p-2 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0]">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="px-2 py-0.5 rounded bg-[#486AAE] text-white text-[10px] font-bold uppercase shrink-0">Video</span>
+                  <span class="text-xs font-medium text-slate-700 truncate">${escapeHtml(t.videoStoragePath || 'No video path')}</span>
+                </div>
+                <span class="text-[11px] text-[#10B190] font-semibold shrink-0 ml-2">${escapeHtml(SUPABASE_CONFIG.videoBucket)}</span>
+              </div>
+              <div class="p-2 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] space-y-1">
+                <div class="flex items-center justify-between">
+                  <span class="text-[11px] font-bold uppercase text-slate-500">Images (${t.imageStoragePaths.length})</span>
+                  <span class="text-[11px] text-slate-400">${escapeHtml(SUPABASE_CONFIG.imageBucket)}</span>
+                </div>
+                ${
+                  t.imageStoragePaths.length > 0
+                    ? t.imageStoragePaths
+                        .map(
+                          (imgPath) => `<div class="text-xs text-slate-700 truncate">${escapeHtml(imgPath)}</div>`
+                        )
+                        .join('')
+                    : `<div class="text-xs text-slate-400">No optional images attached.</div>`
+                }
+              </div>
+            </div>
+          </div>
+
+          ${
+            state.activeRole === 'Operations'
+              ? `
+            <div class="bg-white p-4 rounded-xl border border-[#E2E8F0] space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Operations Actions (${escapeHtml(state.activeFacility)})</span>
+                ${
+                  !modifiable
+                    ? `<span class="text-xs text-slate-500 italic">Edit &amp; Delete locked after verdict "${escapeHtml(t.verdict)}".</span>`
+                    : ''
+                }
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2.5">
+                ${
+                  modifiable
+                    ? `
+                  <button type="button" data-action="edit-ticket" data-id="${escapeHtml(t.id)}"
+                    class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#EEF3FC] hover:bg-blue-100 text-[#486AAE] transition cursor-pointer">
+                    ${needsRaiserDetailsHere ? 'Add Details &amp; Resubmit' : 'Edit Ticket'}
+                  </button>
+                  <button type="button" data-action="delete-ticket" data-id="${escapeHtml(t.id)}"
+                    class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 transition cursor-pointer">
+                    Delete Ticket
+                  </button>
+                `
+                    : `
+                  <button type="button" disabled
+                    class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed">
+                    Edit Ticket (Locked)
+                  </button>
+                  <button type="button" disabled
+                    class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed">
+                    Delete Ticket (Locked)
+                  </button>
+                `
+                }
+
+                ${
+                  isHitNodeHere
+                    ? `
+                  <button type="button" data-action="mark-action-done" data-id="${escapeHtml(t.id)}"
+                    class="px-4 py-2 rounded-xl text-xs font-semibold bg-[#FF6F61] hover:bg-[#F25A4B] text-white shadow-2xs transition cursor-pointer">
+                    Mark as Action Done
+                  </button>
+                `
+                    : ''
+                }
+
+                ${
+                  isOppositeNodeHere
+                    ? `
+                  <button type="button" data-action="confirm-closure" data-id="${escapeHtml(t.id)}"
+                    class="px-4 py-2 rounded-xl text-xs font-semibold bg-[#10B190] hover:bg-[#208376] text-white shadow-2xs transition cursor-pointer">
+                    Confirm Closure
+                  </button>
+                `
+                    : ''
+                }
+              </div>
+
+              ${
+                isOppositeNodeHere
+                  ? `
+                <div class="pt-2 border-t border-slate-100 flex flex-col sm:flex-row gap-2">
+                  <input type="text" id="rejectReason_${escapeHtml(t.id)}"
+                    placeholder="Enter mandatory reason to Reject / Not Done in System..."
+                    class="flex-1 px-3 py-2 rounded-xl text-xs border border-[#E2E8F0] focus:outline-none focus:border-[#FF6F61]" />
+                  <button type="button" data-action="reject-not-done" data-id="${escapeHtml(t.id)}"
+                    class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white transition cursor-pointer shrink-0">
+                    Reject / Not Done in System
+                  </button>
+                </div>
+              `
+                  : ''
+              }
+            </div>
+          `
+              : ''
+          }
+
+          <div class="bg-white p-3.5 rounded-xl border border-[#E2E8F0]">
+            <div class="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">Activity Logs</div>
+            <div class="space-y-2">
+              ${
+                t.history && t.history.length > 0
+                  ? t.history
+                      .map(
+                        (h) => `
+                  <div class="flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1 text-xs border-b border-slate-100 last:border-b-0 pb-1.5 last:pb-0">
+                    <div>
+                      <span class="font-semibold text-slate-800">${escapeHtml(h.action)}</span>
+                      <span class="text-slate-500">by ${escapeHtml(h.actor)}</span>
+                      ${h.detail ? `<p class="text-slate-600 mt-0.5">${escapeHtml(h.detail)}</p>` : ''}
+                    </div>
+                    <span class="text-[11px] text-slate-400 shrink-0">${formatDateTime(h.timestamp)}</span>
+                  </div>
+                `
+                      )
+                      .join('')
+                  : `<div class="text-xs text-slate-400">No activity logs recorded yet.</div>`
+              }
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderOperationsView() {
+      const fac = getFacilityInfo(state.activeFacility);
+      const facilityTickets = state.tickets.filter(
+        (t) =>
+          t.raisedByFacility === state.activeFacility ||
+          t.sourceFacilityCode === state.activeFacility ||
+          t.destinationFacilityCode === state.activeFacility
+      );
+
+      const filteredTickets = facilityTickets.filter((t) => {
+        const { hitNode, oppositeNode } = getWorkflowNodes(t);
+        const isAwaitingRaiser =
+          t.status === 'Awaiting Raiser Details' && t.raisedByFacility === state.activeFacility;
+        const isHitActionPending =
+          t.status !== 'Closed' &&
+          t.status !== 'Awaiting Closure Confirmation' &&
+          hitNode === state.activeFacility;
+        const isOppConfirmPending =
+          t.status === 'Awaiting Closure Confirmation' && oppositeNode === state.activeFacility;
+
+        if (state.opsFilterTab === 'action_needed') {
+          return isAwaitingRaiser || isHitActionPending || isOppConfirmPending;
+        }
+        if (state.opsFilterTab === 'raised_by_me') {
+          return t.raisedByFacility === state.activeFacility;
+        }
+        if (state.opsFilterTab === 'closed') {
+          return t.status === 'Closed';
+        }
+        return true;
+      });
+
+      return `
+        <div class="space-y-6">
+          <div class="bg-white border border-[#E2E8F0] rounded-2xl p-5 sm:p-6 shadow-2xs flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+            <div class="space-y-1.5">
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#EEF3FC] text-[#486AAE]">
+                ${escapeHtml(fac.code)} • ${escapeHtml(fac.type)}
+              </span>
+              <h2 class="text-lg sm:text-xl font-bold text-slate-900">
+                ${escapeHtml(fac.name)} — Operations Queue
+              </h2>
+              <p class="text-xs sm:text-sm text-slate-600">
+                Stock transfer tickets linked to <strong>${escapeHtml(state.activeFacility)}</strong>. Edit/Delete is locked once a verdict is assigned.
+              </p>
+            </div>
+
+            <button type="button" data-action="open-new-complaint"
+              class="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-[#FF6F61] hover:bg-[#F25A4B] text-white shadow-2xs transition cursor-pointer shrink-0">
+              <span>+ New Complaint</span>
+            </button>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            ${[
+              { id: 'all', label: `All Facility Tickets (${facilityTickets.length})` },
+              { id: 'action_needed', label: 'Action Needed' },
+              { id: 'raised_by_me', label: 'Raised by Node' },
+              { id: 'closed', label: 'Closed' },
+            ]
+              .map(
+                (tab) => `
+              <button type="button" data-action="ops-filter-tab" data-tab="${tab.id}"
+                class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium transition cursor-pointer ${
+                  state.opsFilterTab === tab.id
+                    ? 'bg-[#486AAE] text-white font-semibold shadow-2xs'
+                    : 'bg-white text-slate-600 border border-[#E2E8F0] hover:bg-slate-50'
+                }">
+                ${escapeHtml(tab.label)}
+              </button>
+            `
+              )
+              .join('')}
+          </div>
+
+          ${
+            filteredTickets.length === 0
+              ? `
+            <div class="bg-white border border-[#E2E8F0] rounded-2xl p-10 text-center text-sm text-slate-500">
+              No complaints found for facility <strong>${escapeHtml(state.activeFacility)}</strong> under this filter.
+            </div>
+          `
+              : `
+            <div class="space-y-3">
+              ${filteredTickets.map((t) => renderOperationsTicketCard(t)).join('')}
+            </div>
+          `
+          }
+        </div>
+      `;
+    }
+
+    function renderOperationsTicketCard(t) {
+      const isExpanded = state.selectedTicketId === t.id;
+      const { hitNode, oppositeNode, verdictInstruction } = getWorkflowNodes(t);
+      const modifiable = canOperationsModify(t);
+
+      const isHitNodeHere =
+        t.status !== 'Closed' &&
+        t.status !== 'Awaiting Closure Confirmation' &&
+        hitNode === state.activeFacility;
+      const isOppositeNodeHere =
+        t.status === 'Awaiting Closure Confirmation' && oppositeNode === state.activeFacility;
+      const needsRaiserDetailsHere =
+        t.status === 'Awaiting Raiser Details' && t.raisedByFacility === state.activeFacility;
+
+      return `
+        <div class="bg-white border ${isExpanded ? 'border-[#486AAE] ring-2 ring-[#486AAE]/10' : 'border-[#E2E8F0]'} rounded-2xl transition overflow-hidden shadow-2xs">
+          <div data-action="toggle-ticket-detail" data-id="${escapeHtml(t.id)}"
+            class="p-4 sm:p-5 cursor-pointer hover:bg-[#F8FAFC]/80 transition">
+            <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+              <div class="space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-sm font-bold text-[#486AAE]">${escapeHtml(t.ticketCode)}</span>
+                  ${renderStatusBadge(t.status)}
+                  ${renderVerdictBadge(t.verdict)}
+                  ${renderAgeingPill(t)}
+                  ${
+                    modifiable
+                      ? `<span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">Editable</span>`
+                      : `<span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-slate-100 text-slate-500 border border-slate-200">Edit/Delete Locked</span>`
+                  }
+                </div>
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm text-slate-700">
+                  <span><strong>Consignment:</strong> ${escapeHtml(t.consignmentNumber)}</span>
+                  <span><strong>PR:</strong> ${escapeHtml(t.prNumber)}</span>
+                  <span><strong>Route:</strong> ${escapeHtml(t.sourceFacilityCode)} (${escapeHtml(t.sourceNodeType)}) → <strong>${escapeHtml(t.destinationFacilityCode)}</strong> (${escapeHtml(t.destinationNodeType)})</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  ${t.issueTypes
+                    .map(
+                      (it) => `<span class="px-2 py-0.5 rounded-md text-xs font-medium bg-slate-100 text-slate-700">${escapeHtml(it)}</span>`
+                    )
+                    .join('')}
+                </div>
+              </div>
+
+              <div class="text-left lg:text-right text-xs text-slate-500">
+                <div>Raised by <strong>${escapeHtml(t.raisedByFacility)}</strong></div>
+                <div>Updated ${formatShortDate(t.updatedAt)}</div>
+              </div>
+            </div>
+
+            <div class="mt-3 px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+              <span><strong>Routing:</strong> ${escapeHtml(verdictInstruction)}</span>
+              ${
+                needsRaiserDetailsHere
+                  ? `<span class="font-semibold text-amber-800">Action: Update &amp; Resubmit</span>`
+                  : isHitNodeHere
+                  ? `<span class="font-semibold text-[#D94E40]">Action: Mark as Action Done</span>`
+                  : isOppositeNodeHere
+                  ? `<span class="font-semibold text-[#486AAE]">Action: Confirm Closure or Reject</span>`
+                  : ''
+              }
+            </div>
+          </div>
+
+          ${isExpanded ? renderTicketExpandedPanel(t, { modifiable, needsRaiserDetailsHere, isHitNodeHere, isOppositeNodeHere }) : ''}
+        </div>
+      `;
+    }
+
+    function getFilteredCentralTickets() {
+      return state.tickets.filter((t) => {
+        if (state.centralNodeType !== 'ALL') {
+          const matchesType =
+            t.sourceNodeType === state.centralNodeType ||
+            t.destinationNodeType === state.centralNodeType;
+          if (!matchesType) return false;
+        }
+        if (state.centralFacilityCode !== 'ALL') {
+          const matchesFac =
+            t.sourceFacilityCode === state.centralFacilityCode ||
+            t.destinationFacilityCode === state.centralFacilityCode ||
+            t.raisedByFacility === state.centralFacilityCode;
+          if (!matchesFac) return false;
+        }
+        if (state.centralDateFrom) {
+          const fromMs = new Date(state.centralDateFrom + 'T00:00:00').getTime();
+          if (new Date(t.createdAt).getTime() < fromMs) return false;
+        }
+        if (state.centralDateTo) {
+          const toMs = new Date(state.centralDateTo + 'T23:59:59').getTime();
+          if (new Date(t.createdAt).getTime() > toMs) return false;
+        }
+        return true;
+      });
+    }
+
+    function renderFilterBar() {
+      const nodeTypeNames = getNodeTypeNames();
+      return `
+        <div class="bg-white border border-[#E2E8F0] rounded-2xl p-4 sm:p-5 shadow-2xs">
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Node Type</label>
+              <select data-action="central-filter-nodetype"
+                class="w-full px-3 py-2 rounded-xl text-xs sm:text-sm bg-[#F8FAFC] border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]">
+                <option value="ALL" ${state.centralNodeType === 'ALL' ? 'selected' : ''}>All Node Types</option>
+                ${nodeTypeNames
+                  .map(
+                    (nt) => `<option value="${escapeHtml(nt)}" ${state.centralNodeType === nt ? 'selected' : ''}>${escapeHtml(nt)}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Exact Facility Code</label>
+              <select data-action="central-filter-facility"
+                class="w-full px-3 py-2 rounded-xl text-xs sm:text-sm bg-[#F8FAFC] border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]">
+                <option value="ALL" ${state.centralFacilityCode === 'ALL' ? 'selected' : ''}>All Facilities</option>
+                ${state.facilities
+                  .map(
+                    (f) => `<option value="${escapeHtml(f.facility_code)}" ${state.centralFacilityCode === f.facility_code ? 'selected' : ''}>${escapeHtml(f.facility_code)} — ${escapeHtml(f.facility_name)}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Created From</label>
+              <input type="date" data-action="central-filter-from" value="${escapeHtml(state.centralDateFrom)}"
+                class="w-full px-3 py-2 rounded-xl text-xs sm:text-sm bg-[#F8FAFC] border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]" />
+            </div>
+
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Created To</label>
+              <input type="date" data-action="central-filter-to" value="${escapeHtml(state.centralDateTo)}"
+                class="w-full px-3 py-2 rounded-xl text-xs sm:text-sm bg-[#F8FAFC] border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]" />
+            </div>
+
+            <div>
+              <button type="button" data-action="central-reset-filters"
+                class="w-full px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 transition cursor-pointer">
+                Reset Filters
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderComplaintsTeamView() {
+      const openQueue = getFilteredCentralTickets().filter((t) => t.status !== 'Closed');
+
+      return `
+        <div class="space-y-6">
+          <div class="bg-white border border-[#E2E8F0] rounded-2xl p-5 sm:p-6 shadow-2xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div>
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#EEF3FC] text-[#486AAE] mb-1.5">
+                Complaints Team Queue
+              </span>
+              <h2 class="text-lg sm:text-xl font-bold text-slate-900">Verdict Assignment &amp; Raiser Clarification</h2>
+              <p class="text-xs sm:text-sm text-slate-600 mt-0.5">
+                <strong>Accept PR</strong> routes to Source node; <strong>Cancel PR</strong> routes to Destination node and starts closure ageing.
+              </p>
+            </div>
+            <div class="px-4 py-2.5 rounded-xl bg-[#EEF3FC] border border-[#486AAE]/20 text-xs sm:text-sm font-semibold text-[#486AAE] shrink-0">
+              Active Queue: ${openQueue.length} Tickets
+            </div>
+          </div>
+
+          ${renderFilterBar()}
+
+          ${
+            openQueue.length === 0
+              ? `
+            <div class="bg-white border border-[#E2E8F0] rounded-2xl p-10 text-center text-sm text-slate-500">
+              No active tickets match the selected filters.
+            </div>
+          `
+              : `
+            <div class="space-y-3">
+              ${openQueue.map((t) => renderComplaintsTeamTicketCard(t)).join('')}
+            </div>
+          `
+          }
+        </div>
+      `;
+    }
+
+    function renderComplaintsTeamTicketCard(t) {
+      const isExpanded = state.selectedTicketId === t.id;
+      const ageingDays = getAgeingDays(t);
+      const over30 = isOpenOver30Days(t);
+
+      return `
+        <div class="bg-white border ${isExpanded ? 'border-[#486AAE] ring-2 ring-[#486AAE]/10' : over30 ? 'border-red-200 bg-red-50/15' : 'border-[#E2E8F0]'} rounded-2xl p-4 sm:p-5 shadow-2xs space-y-4">
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-center text-xs sm:text-sm">
+            <div class="lg:col-span-2">
+              <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Ticket ID</div>
+              <div class="font-bold text-[#486AAE]">${escapeHtml(t.ticketCode)}</div>
+            </div>
+
+            <div class="lg:col-span-2">
+              <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Consignment / PR</div>
+              <div class="font-semibold text-slate-800">${escapeHtml(t.consignmentNumber)}</div>
+              <div class="text-xs text-slate-500">${escapeHtml(t.prNumber)}</div>
+            </div>
+
+            <div class="lg:col-span-2">
+              <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Source → Destination</div>
+              <div class="font-semibold text-slate-800">${escapeHtml(t.sourceFacilityCode)} → ${escapeHtml(t.destinationFacilityCode)}</div>
+              <div class="text-[11px] text-slate-500">${escapeHtml(t.sourceNodeType)} → ${escapeHtml(t.destinationNodeType)}</div>
+            </div>
+
+            <div class="lg:col-span-2">
+              <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Issue Types</div>
+              <div class="flex flex-wrap gap-1 mt-0.5">
+                ${t.issueTypes
+                  .map(
+                    (it) => `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[11px] font-medium">${escapeHtml(it)}</span>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            <div class="lg:col-span-2 flex flex-wrap lg:flex-col gap-1.5">
+              <div>${renderStatusBadge(t.status)}</div>
+              <div>${renderVerdictBadge(t.verdict)}</div>
+            </div>
+
+            <div class="lg:col-span-2 flex items-center justify-between lg:justify-end gap-2">
+              <div class="px-2.5 py-1.5 rounded-xl border ${
+                over30
+                  ? 'bg-red-100 border-red-300 text-red-700'
+                  : ageingDays !== null
+                  ? 'bg-[#FFF1EF] border-[#FF6F61]/30 text-[#D94E40]'
+                  : 'bg-slate-100 border-slate-200 text-slate-600'
+              }">
+                <div class="text-[10px] font-bold uppercase tracking-wider opacity-80">Days Ageing</div>
+                <div class="text-xs sm:text-sm font-extrabold">
+                  ${ageingDays !== null ? `${ageingDays} ${ageingDays === 1 ? 'day' : 'days'}${over30 ? ' (>30d)' : ''}` : 'Pre-verdict'}
+                </div>
+              </div>
+
+              <button type="button" data-action="toggle-ticket-detail" data-id="${escapeHtml(t.id)}"
+                class="px-2.5 py-2 rounded-xl text-xs font-semibold bg-[#F8FAFC] hover:bg-slate-100 text-slate-700 border border-[#E2E8F0] cursor-pointer shrink-0">
+                ${isExpanded ? 'Hide' : 'Details'}
+              </button>
+            </div>
+          </div>
+
+          <div class="pt-3 border-t border-slate-100 grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="bg-[#F8FAFC] p-3.5 rounded-xl border border-[#E2E8F0] space-y-2">
+              <div class="text-xs font-semibold text-slate-700">Assign Verdict</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button type="button" data-action="assign-verdict" data-id="${escapeHtml(t.id)}" data-verdict="Accept PR"
+                  class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#486AAE] hover:bg-[#3B5894] text-white transition cursor-pointer">
+                  Accept PR (Route to ${escapeHtml(t.sourceFacilityCode)})
+                </button>
+                <button type="button" data-action="assign-verdict" data-id="${escapeHtml(t.id)}" data-verdict="Cancel PR"
+                  class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#FF6F61] hover:bg-[#F25A4B] text-white transition cursor-pointer">
+                  Cancel PR (Route to ${escapeHtml(t.destinationFacilityCode)})
+                </button>
+              </div>
+            </div>
+
+            <div class="bg-[#F8FAFC] p-3.5 rounded-xl border border-[#E2E8F0] space-y-2">
+              <label for="clarifyComment_${escapeHtml(t.id)}" class="block text-xs font-semibold text-slate-700">
+                Send Back for Additional Details (Mandatory Comment)
+              </label>
+              <div class="flex flex-col sm:flex-row gap-2">
+                <input type="text" id="clarifyComment_${escapeHtml(t.id)}"
+                  value="${escapeHtml(t.additionalDetailsRequest || '')}"
+                  placeholder="Specify missing batch photo, SKU count, or clarification..."
+                  class="flex-1 px-3 py-2 rounded-xl text-xs bg-white border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]" />
+                <button type="button" data-action="send-back-details" data-id="${escapeHtml(t.id)}"
+                  class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-amber-500 hover:bg-amber-600 text-white transition cursor-pointer shrink-0">
+                  Send Back
+                </button>
+              </div>
+            </div>
+          </div>
+
+          ${isExpanded ? renderTicketExpandedPanel(t, { modifiable: false }) : ''}
+        </div>
+      `;
+    }
+
+    function renderCentralOpsDashboard() {
+      const filtered = getFilteredCentralTickets();
+
+      const sorted = [...filtered].sort((a, b) => {
+        const ageA = getAgeingDays(a);
+        const ageB = getAgeingDays(b);
+        if (ageA === null && ageB === null) return 0;
+        if (ageA === null) return 1;
+        if (ageB === null) return -1;
+        return ageB - ageA;
+      });
+
+      const openCount = filtered.filter((t) => t.status !== 'Closed').length;
+      const closedCount = filtered.filter((t) => t.status === 'Closed').length;
+      const over30Count = filtered.filter((t) => isOpenOver30Days(t)).length;
+
+      return `
+        <div class="space-y-6">
+          <div class="bg-white border border-[#E2E8F0] rounded-2xl p-5 sm:p-6 shadow-2xs">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#EEF3FC] text-[#486AAE] mb-1.5">
+              Central Operations Control Tower
+            </span>
+            <h2 class="text-lg sm:text-xl font-bold text-slate-900">Stock Transfer Ageing &amp; Resolution Overview</h2>
+            <p class="text-xs sm:text-sm text-slate-600 mt-0.5">
+              Closure ageing is computed from <code class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-800 text-xs">verdict_at</code> once a verdict is set, sorted highest ageing first.
+            </p>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div class="bg-white border border-[#E2E8F0] rounded-2xl p-5 shadow-2xs">
+              <div class="text-xs font-semibold uppercase tracking-wider text-slate-400">Open Tickets</div>
+              <div class="mt-2 flex items-baseline justify-between">
+                <span class="text-3xl font-bold text-[#486AAE]">${openCount}</span>
+                <span class="text-xs font-medium text-slate-500">Active / In-flight</span>
+              </div>
+            </div>
+
+            <div class="bg-white border border-[#E2E8F0] rounded-2xl p-5 shadow-2xs">
+              <div class="text-xs font-semibold uppercase tracking-wider text-slate-400">Closed Tickets</div>
+              <div class="mt-2 flex items-baseline justify-between">
+                <span class="text-3xl font-bold text-[#10B190]">${closedCount}</span>
+                <span class="text-xs font-medium text-[#208376]">Confirmed &amp; Settled</span>
+              </div>
+            </div>
+
+            <div class="bg-white border ${over30Count > 0 ? 'border-red-200 bg-red-50/30' : 'border-[#E2E8F0]'} rounded-2xl p-5 shadow-2xs">
+              <div class="text-xs font-semibold uppercase tracking-wider ${over30Count > 0 ? 'text-red-600' : 'text-slate-400'}">Open Tickets &gt; 30 Days</div>
+              <div class="mt-2 flex items-baseline justify-between">
+                <span class="text-3xl font-bold ${over30Count > 0 ? 'text-red-600' : 'text-slate-800'}">${over30Count}</span>
+                <span class="text-xs font-semibold ${over30Count > 0 ? 'text-red-600' : 'text-slate-400'}">Breach Watch (&gt;30d)</span>
+              </div>
+            </div>
+          </div>
+
+          ${renderFilterBar()}
+
+          <div class="bg-white border border-[#E2E8F0] rounded-2xl shadow-2xs overflow-hidden">
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    <th class="py-3 px-4">Ticket ID</th>
+                    <th class="py-3 px-4">Consignment</th>
+                    <th class="py-3 px-4">PR</th>
+                    <th class="py-3 px-4">Source</th>
+                    <th class="py-3 px-4">Destination</th>
+                    <th class="py-3 px-4">Issue Types</th>
+                    <th class="py-3 px-4">Status</th>
+                    <th class="py-3 px-4">Verdict</th>
+                    <th class="py-3 px-4">Ageing Days</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 text-xs sm:text-sm">
+                  ${
+                    sorted.length === 0
+                      ? `
+                    <tr>
+                      <td colspan="9" class="py-8 text-center text-slate-500">No tickets match the selected filters.</td>
+                    </tr>
+                  `
+                      : sorted
+                          .map((t) => {
+                            const expanded = state.selectedTicketId === t.id;
+                            return `
+                        <tr data-action="toggle-ticket-detail" data-id="${escapeHtml(t.id)}"
+                          class="hover:bg-[#F8FAFC] cursor-pointer transition ${isOpenOver30Days(t) ? 'bg-red-50/25' : ''}">
+                          <td class="py-3 px-4 font-bold text-[#486AAE] whitespace-nowrap">${escapeHtml(t.ticketCode)}</td>
+                          <td class="py-3 px-4 whitespace-nowrap font-medium">${escapeHtml(t.consignmentNumber)}</td>
+                          <td class="py-3 px-4 whitespace-nowrap">${escapeHtml(t.prNumber)}</td>
+                          <td class="py-3 px-4 whitespace-nowrap">
+                            <div class="font-semibold text-slate-800">${escapeHtml(t.sourceFacilityCode)}</div>
+                            <div class="text-[11px] text-slate-500">${escapeHtml(t.sourceNodeType)}</div>
+                          </td>
+                          <td class="py-3 px-4 whitespace-nowrap">
+                            <div class="font-semibold text-slate-800">${escapeHtml(t.destinationFacilityCode)}</div>
+                            <div class="text-[11px] text-slate-500">${escapeHtml(t.destinationNodeType)}</div>
+                          </td>
+                          <td class="py-3 px-4">
+                            <div class="flex flex-wrap gap-1 max-w-[180px]">
+                              ${t.issueTypes
+                                .map(
+                                  (it) => `<span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[11px] font-medium">${escapeHtml(it)}</span>`
+                                )
+                                .join('')}
+                            </div>
+                          </td>
+                          <td class="py-3 px-4 whitespace-nowrap">${renderStatusBadge(t.status)}</td>
+                          <td class="py-3 px-4 whitespace-nowrap">${renderVerdictBadge(t.verdict)}</td>
+                          <td class="py-3 px-4 whitespace-nowrap">${renderAgeingPill(t)}</td>
+                        </tr>
+                        ${
+                          expanded
+                            ? `
+                          <tr>
+                            <td colspan="9" class="p-0">
+                              ${renderTicketExpandedPanel(t, { modifiable: false })}
+                            </td>
+                          </tr>
+                        `
+                            : ''
+                        }
+                      `;
+                          })
+                          .join('')
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderAdminView() {
+      const nodeTypeNames = getNodeTypeNames();
+      const issueTypeNames = getIssueTypeNames();
+
+      return `
+        <div class="space-y-6">
+          <div class="bg-white border border-[#E2E8F0] rounded-2xl p-5 sm:p-6 shadow-2xs">
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#EEF3FC] text-[#486AAE] mb-1.5">
+              Admin Configuration &amp; Governance
+            </span>
+            <h2 class="text-lg sm:text-xl font-bold text-slate-900">User Mappings, Master Catalogs &amp; Ticket Overrides</h2>
+            <p class="text-xs sm:text-sm text-slate-600 mt-0.5">
+              Persist <code class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-800 text-xs">@1mg.com</code> user access mappings, node types, facilities, issue types, and override deletes directly to Supabase.
+            </p>
+          </div>
+
+          <div class="bg-white border border-[#E2E8F0] rounded-2xl p-5 sm:p-6 shadow-2xs space-y-5">
+            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <h3 class="text-base font-bold text-slate-900">User-to-Facility &amp; Role Mappings</h3>
+                <p class="text-xs text-slate-500">All mapped emails must end with @1mg.com.</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2.5">
+                <button type="button" data-action="download-csv-template"
+                  class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#EEF3FC] hover:bg-blue-100 text-[#486AAE] transition cursor-pointer">
+                  Download CSV Template
+                </button>
+                <label class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#FF6F61] hover:bg-[#F25A4B] text-white transition cursor-pointer">
+                  <span>Bulk CSV Upload Preview</span>
+                  <input type="file" accept=".csv,text/csv" data-action="upload-csv-preview" class="hidden" />
+                </label>
+              </div>
+            </div>
+
+            <div class="p-4 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Full Name</label>
+                <input type="text" id="adminMapName" value="${escapeHtml(state.newMappingName)}" placeholder="e.g., Kabir Mehta"
+                  class="w-full px-3 py-2 rounded-xl text-xs bg-white border border-[#E2E8F0]" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Email (@1mg.com)</label>
+                <input type="email" id="adminMapEmail" value="${escapeHtml(state.newMappingEmail)}" placeholder="kabir.m@1mg.com"
+                  class="w-full px-3 py-2 rounded-xl text-xs bg-white border border-[#E2E8F0]" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Role</label>
+                <select id="adminMapRole" class="w-full px-3 py-2 rounded-xl text-xs bg-white border border-[#E2E8F0]">
+                  ${ROLES.map((r) => `<option value="${escapeHtml(r)}" ${state.newMappingRole === r ? 'selected' : ''}>${escapeHtml(r)}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Facility Code (Ops)</label>
+                <select id="adminMapFacility" class="w-full px-3 py-2 rounded-xl text-xs bg-white border border-[#E2E8F0]">
+                  ${state.facilities.map((f) => `<option value="${escapeHtml(f.facility_code)}">${escapeHtml(f.facility_code)} (${escapeHtml(f.node_type_name)})</option>`).join('')}
+                </select>
+              </div>
+              <div class="md:col-span-4 flex justify-end">
+                <button type="button" data-action="admin-add-mapping"
+                  class="px-4 py-2 rounded-xl text-xs font-semibold bg-[#486AAE] hover:bg-[#3B5894] text-white transition cursor-pointer">
+                  + Save Mapping to Supabase
+                </button>
+              </div>
+            </div>
+
+            ${
+              state.csvPreviewRows.length > 0
+                ? `
+              <div class="p-4 rounded-xl bg-blue-50/60 border border-blue-200 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="text-xs font-bold text-[#486AAE]">
+                    CSV Preview (${escapeHtml(state.csvFileName || 'mappings.csv')}) — ${state.csvPreviewRows.length} rows
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button type="button" data-action="apply-csv-preview"
+                      class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#10B190] hover:bg-[#208376] text-white cursor-pointer">
+                      Save Rows to Supabase
+                    </button>
+                    <button type="button" data-action="clear-csv-preview"
+                      class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-white text-slate-600 border border-slate-200 cursor-pointer">
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+                <div class="overflow-x-auto bg-white rounded-lg border border-blue-100">
+                  <table class="w-full text-left text-xs">
+                    <thead class="bg-slate-50 text-slate-500">
+                      <tr>
+                        <th class="py-2 px-3">Name</th>
+                        <th class="py-2 px-3">Email</th>
+                        <th class="py-2 px-3">Role</th>
+                        <th class="py-2 px-3">Facility Codes</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                      ${state.csvPreviewRows
+                        .map(
+                          (row) => `
+                        <tr>
+                          <td class="py-2 px-3 font-medium">${escapeHtml(row.full_name)}</td>
+                          <td class="py-2 px-3">${escapeHtml(row.email)}</td>
+                          <td class="py-2 px-3">${escapeHtml(row.roles.join(', '))}</td>
+                          <td class="py-2 px-3">${escapeHtml(row.facility_codes.join(', ') || '—')}</td>
+                        </tr>
+                      `
+                        )
+                        .join('')}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            `
+                : ''
+            }
+
+            <div class="overflow-x-auto border border-[#E2E8F0] rounded-xl">
+              <table class="w-full text-left text-xs sm:text-sm">
+                <thead class="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th class="py-3 px-4">User</th>
+                    <th class="py-3 px-4">Email</th>
+                    <th class="py-3 px-4">Roles</th>
+                    <th class="py-3 px-4">Mapped Facility Codes</th>
+                    <th class="py-3 px-4">Primary Role</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${state.userMappings
+                    .map((u) => {
+                      const rolesArr = Array.isArray(u.roles) ? u.roles : [];
+                      const facsArr = Array.isArray(u.facility_codes) ? u.facility_codes : [];
+                      return `
+                      <tr>
+                        <td class="py-3 px-4 font-semibold text-slate-800">${escapeHtml(u.full_name || '—')}</td>
+                        <td class="py-3 px-4 text-slate-600">${escapeHtml(u.email)}</td>
+                        <td class="py-3 px-4">
+                          ${rolesArr
+                            .map(
+                              (r) => `<span class="inline-block mr-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#EEF3FC] text-[#486AAE]">${escapeHtml(r)}</span>`
+                            )
+                            .join('')}
+                        </td>
+                        <td class="py-3 px-4">
+                          ${
+                            facsArr.length > 0
+                              ? facsArr
+                                  .map(
+                                    (fc) => `<span class="inline-block mr-1 mb-1 px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-xs font-medium">${escapeHtml(fc)}</span>`
+                                  )
+                                  .join('')
+                              : '<span class="text-slate-400 text-xs">Global / Non-facility</span>'
+                          }
+                        </td>
+                        <td class="py-3 px-4">
+                          <select data-action="admin-edit-user-role" data-userid="${escapeHtml(u.id)}"
+                            class="px-2.5 py-1.5 rounded-lg text-xs bg-[#F8FAFC] border border-[#E2E8F0]">
+                            ${ROLES.map((r) => `<option value="${escapeHtml(r)}" ${rolesArr[0] === r ? 'selected' : ''}>${escapeHtml(r)}</option>`).join('')}
+                          </select>
+                        </td>
+                      </tr>
+                    `;
+                    })
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+            <div class="bg-white border border-[#E2E8F0] rounded-2xl p-5 shadow-2xs space-y-3">
+              <h3 class="text-sm font-bold text-slate-900">Node Types (${nodeTypeNames.length})</h3>
+              <div class="flex flex-wrap gap-1.5">
+                ${nodeTypeNames
+                  .map(
+                    (nt) => `<span class="px-2.5 py-1 rounded-lg text-xs font-medium bg-[#F8FAFC] border border-[#E2E8F0] text-slate-700">${escapeHtml(nt)}</span>`
+                  )
+                  .join('')}
+              </div>
+              <div class="flex gap-2 pt-1">
+                <input type="text" id="newNodeTypeInput" value="${escapeHtml(state.newNodeTypeInput)}" placeholder="New Node Type..."
+                  class="flex-1 px-3 py-2 rounded-xl text-xs border border-[#E2E8F0]" />
+                <button type="button" data-action="admin-add-nodetype"
+                  class="px-3 py-2 rounded-xl text-xs font-semibold bg-[#486AAE] hover:bg-[#3B5894] text-white cursor-pointer shrink-0">
+                  Add
+                </button>
+              </div>
+            </div>
+
+            <div class="bg-white border border-[#E2E8F0] rounded-2xl p-5 shadow-2xs space-y-3">
+              <h3 class="text-sm font-bold text-slate-900">Issue Types (${issueTypeNames.length})</h3>
+              <div class="flex flex-wrap gap-1.5">
+                ${issueTypeNames
+                  .map(
+                    (it) => `<span class="px-2.5 py-1 rounded-lg text-xs font-medium bg-[#FFF1EF] border border-[#FF6F61]/25 text-[#D94E40]">${escapeHtml(it)}</span>`
+                  )
+                  .join('')}
+              </div>
+              <div class="flex gap-2 pt-1">
+                <input type="text" id="newIssueTypeInput" value="${escapeHtml(state.newIssueTypeInput)}" placeholder="New Issue Type..."
+                  class="flex-1 px-3 py-2 rounded-xl text-xs border border-[#E2E8F0]" />
+                <button type="button" data-action="admin-add-issuetype"
+                  class="px-3 py-2 rounded-xl text-xs font-semibold bg-[#FF6F61] hover:bg-[#F25A4B] text-white cursor-pointer shrink-0">
+                  Add
+                </button>
+              </div>
+            </div>
+
+            <div class="bg-white border border-[#E2E8F0] rounded-2xl p-5 shadow-2xs space-y-3">
+              <h3 class="text-sm font-bold text-slate-900">Add Node Facility (${state.facilities.length})</h3>
+              <div class="space-y-2">
+                <div class="grid grid-cols-2 gap-2">
+                  <input type="text" id="newFacCodeInput" value="${escapeHtml(state.newFacCodeInput)}" placeholder="Code (e.g. BOM-ZP-09)"
+                    class="px-3 py-2 rounded-xl text-xs border border-[#E2E8F0]" />
+                  <select id="newFacTypeInput" class="px-3 py-2 rounded-xl text-xs border border-[#E2E8F0] bg-white">
+                    ${nodeTypeNames.map((nt) => `<option value="${escapeHtml(nt)}" ${state.newFacTypeInput === nt ? 'selected' : ''}>${escapeHtml(nt)}</option>`).join('')}
+                  </select>
+                </div>
+                <input type="text" id="newFacNameInput" value="${escapeHtml(state.newFacNameInput)}" placeholder="Facility Name (e.g. Andheri Zipee DS)"
+                  class="w-full px-3 py-2 rounded-xl text-xs border border-[#E2E8F0]" />
+                <input type="text" id="newFacCityInput" value="${escapeHtml(state.newFacCityInput)}" placeholder="City (optional)"
+                  class="w-full px-3 py-2 rounded-xl text-xs border border-[#E2E8F0]" />
+                <button type="button" data-action="admin-add-facility"
+                  class="w-full px-3 py-2 rounded-xl text-xs font-semibold bg-[#10B190] hover:bg-[#208376] text-white cursor-pointer">
+                  + Add Facility to Supabase
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="bg-white border border-[#E2E8F0] rounded-2xl p-5 sm:p-6 shadow-2xs space-y-3">
+            <h3 class="text-base font-bold text-slate-900">Ticket Governance &amp; Override Delete</h3>
+            <div class="divide-y divide-slate-100 border border-[#E2E8F0] rounded-xl overflow-hidden">
+              ${state.tickets
+                .map(
+                  (t) => `
+                <div class="p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 bg-white hover:bg-[#F8FAFC] text-xs sm:text-sm">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-bold text-[#486AAE]">${escapeHtml(t.ticketCode)}</span>
+                    <span>${escapeHtml(t.consignmentNumber)}</span>
+                    ${renderStatusBadge(t.status)}
+                    ${renderVerdictBadge(t.verdict)}
+                  </div>
+                  <button type="button" data-action="admin-override-delete" data-id="${escapeHtml(t.id)}"
+                    class="px-3 py-1.5 rounded-xl text-xs font-semibold bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 transition cursor-pointer self-start sm:self-auto">
+                    Override Delete
+                  </button>
+                </div>
+              `
+                )
+                .join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderComplaintModal() {
+      if (!state.newComplaintModalOpen) return '';
+
+      const nodeTypeNames = getNodeTypeNames();
+      const issueTypeNames = getIssueTypeNames();
+      const existing = state.editingTicketId
+        ? state.tickets.find((t) => t.id === state.editingTicketId)
+        : null;
+
+      const defaultSourceType = existing ? existing.sourceNodeType : nodeTypeNames[0] || 'Warehouse';
+      const matchingSourceFacs = state.facilities.filter((f) => f.node_type_name === defaultSourceType);
+      const sourceFacList = matchingSourceFacs.length > 0 ? matchingSourceFacs : state.facilities;
+      const defaultSourceFac = existing
+        ? existing.sourceFacilityCode
+        : sourceFacList[0]?.facility_code || '';
+
+      const defaultDestType = existing ? existing.destinationNodeType : nodeTypeNames[0] || 'Retail store';
+      const matchingDestFacs = state.facilities.filter((f) => f.node_type_name === defaultDestType);
+      const destFacList = matchingDestFacs.length > 0 ? matchingDestFacs : state.facilities;
+      const defaultDestFac = existing
+        ? existing.destinationFacilityCode
+        : destFacList[0]?.facility_code || '';
+
+      const selectedIssues = existing ? existing.issueTypes : [];
+
+      return `
+        <div class="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-2xs flex items-center justify-center p-4 overflow-y-auto">
+          <div class="bg-white border border-[#E2E8F0] rounded-2xl max-w-2xl w-full p-6 shadow-xl my-8 space-y-5">
+            <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 class="text-lg font-bold text-slate-900">
+                  ${existing ? `Edit Complaint (${escapeHtml(existing.ticketCode)})` : 'Raise New Stock Transfer Complaint'}
+                </h3>
+                <p class="text-xs text-slate-500">
+                  Raising from <strong>${escapeHtml(state.activeFacility || 'Operations')}</strong> • Video uploads to <strong>${escapeHtml(SUPABASE_CONFIG.videoBucket)}</strong>.
+                </p>
+              </div>
+              <button type="button" data-action="close-complaint-modal"
+                class="w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-600 cursor-pointer">
+                ✕
+              </button>
+            </div>
+
+            <form id="complaintForm" class="space-y-4 text-xs sm:text-sm">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label class="block font-semibold text-slate-700 mb-1">Consignment Number *</label>
+                  <input type="text" id="cmpConsignment" required
+                    value="${escapeHtml(existing ? existing.consignmentNumber : '')}"
+                    placeholder="e.g., CN-8890123"
+                    class="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]" />
+                </div>
+                <div>
+                  <label class="block font-semibold text-slate-700 mb-1">PR Number *</label>
+                  <input type="text" id="cmpPrNumber" required
+                    value="${escapeHtml(existing ? existing.prNumber : '')}"
+                    placeholder="e.g., PR-560192"
+                    class="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]" />
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label class="block font-semibold text-slate-700 mb-1">Source Node Type *</label>
+                  <select id="cmpSourceNodeType" data-action="modal-source-type-change"
+                    class="w-full px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]">
+                    ${nodeTypeNames
+                      .map(
+                        (nt) => `<option value="${escapeHtml(nt)}" ${defaultSourceType === nt ? 'selected' : ''}>${escapeHtml(nt)}</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="block font-semibold text-slate-700 mb-1">Source Node Facility Code *</label>
+                  <select id="cmpSourceFacilityCode"
+                    class="w-full px-3 py-2 rounded-xl bg-white border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]">
+                    ${sourceFacList
+                      .map(
+                        (f) => `<option value="${escapeHtml(f.facility_code)}" ${defaultSourceFac === f.facility_code ? 'selected' : ''}>${escapeHtml(f.facility_code)} — ${escapeHtml(f.facility_name)}</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label class="block font-semibold text-slate-700 mb-1">Destination Node Type *</label>
+                  <select id="cmpDestNodeType" data-action="modal-dest-type-change"
+                    class="w-full px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]">
+                    ${nodeTypeNames
+                      .map(
+                        (nt) => `<option value="${escapeHtml(nt)}" ${defaultDestType === nt ? 'selected' : ''}>${escapeHtml(nt)}</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="block font-semibold text-slate-700 mb-1">Destination Node Facility Code *</label>
+                  <select id="cmpDestFacilityCode"
+                    class="w-full px-3 py-2 rounded-xl bg-white border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]">
+                    ${destFacList
+                      .map(
+                        (f) => `<option value="${escapeHtml(f.facility_code)}" ${defaultDestFac === f.facility_code ? 'selected' : ''}>${escapeHtml(f.facility_code)} — ${escapeHtml(f.facility_name)}</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1.5">Issue Types *</label>
+                <div class="flex flex-wrap gap-2">
+                  ${issueTypeNames
+                    .map((it) => {
+                      const checked = selectedIssues.includes(it);
+                      return `
+                      <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium cursor-pointer transition ${
+                        checked
+                          ? 'bg-[#FFF1EF] border-[#FF6F61] text-[#D94E40] font-semibold'
+                          : 'bg-[#F8FAFC] border-[#E2E8F0] text-slate-700 hover:bg-slate-100'
+                      }">
+                        <input type="checkbox" name="cmpIssueTypes" value="${escapeHtml(it)}" ${checked ? 'checked' : ''} class="accent-[#FF6F61]" />
+                        <span>${escapeHtml(it)}</span>
+                      </label>
+                    `;
+                    })
+                    .join('')}
+                </div>
+              </div>
+
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">SKU IDs &amp; Quantities</label>
+                <input type="text" id="cmpSkuDetails"
+                  value="${escapeHtml(existing ? existing.skuNotes : '')}"
+                  placeholder="e.g., SKU-10421 (x 20)"
+                  class="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]" />
+              </div>
+
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">Issue Notes</label>
+                <textarea id="cmpNotes" rows="2"
+                  placeholder="Additional details about shortage, damage, expiry, QR mismatch, or ERP mismatch..."
+                  class="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] focus:outline-none focus:border-[#486AAE]"></textarea>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div class="p-3 rounded-xl bg-[#FFF1EF]/60 border border-[#FF6F61]/30 space-y-1.5">
+                  <label for="cmpVideoInput" class="block text-xs font-bold text-[#D94E40]">
+                    Video Proof File ${existing && existing.videoStoragePath ? '(Optional replacement)' : '* (Mandatory)'}
+                  </label>
+                  <input type="file" id="cmpVideoInput" accept="video/mp4,video/quicktime,video/webm,video/x-msvideo"
+                    class="block w-full text-xs text-slate-600 file:mr-2 file:py-1.5 file:px-2.5 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-[#FF6F61] file:text-white hover:file:bg-[#F25A4B] cursor-pointer" />
+                  <div class="text-[11px] text-slate-600 truncate">
+                    ${
+                      state.selectedVideoFile
+                        ? `Selected: <strong>${escapeHtml(state.selectedVideoFile.name)}</strong>`
+                        : existing?.videoStoragePath
+                        ? `Current path: ${escapeHtml(existing.videoStoragePath)}`
+                        : 'No video selected yet (max 100 MB)'
+                    }
+                  </div>
+                </div>
+
+                <div class="p-3 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] space-y-1.5">
+                  <label for="cmpImageInput" class="block text-xs font-bold text-slate-700">
+                    Image Proof File (Optional)
+                  </label>
+                  <input type="file" id="cmpImageInput" accept="image/jpeg,image/png,image/webp"
+                    class="block w-full text-xs text-slate-600 file:mr-2 file:py-1.5 file:px-2.5 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-[#486AAE] file:text-white hover:file:bg-[#3B5894] cursor-pointer" />
+                  <div class="text-[11px] text-slate-600 truncate">
+                    ${
+                      state.selectedImageFile
+                        ? `Selected: <strong>${escapeHtml(state.selectedImageFile.name)}</strong>`
+                        : 'Optional image (max 10 MB)'
+                    }
+                  </div>
+                </div>
+              </div>
+
+              <div class="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
+                <button type="button" data-action="close-complaint-modal"
+                  class="px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer">
+                  Cancel
+                </button>
+                <button type="submit" ${state.isMutating ? 'disabled' : ''}
+                  class="px-5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-[#FF6F61] hover:bg-[#F25A4B] disabled:opacity-60 text-white shadow-2xs cursor-pointer">
+                  ${state.isMutating ? 'Saving...' : existing ? 'Save Changes' : 'Submit Complaint'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderToast() {
+      if (!state.toast) return '';
+      const styles = {
+        success: 'bg-[#208376] text-white',
+        error: 'bg-rose-600 text-white',
+        info: 'bg-[#486AAE] text-white',
+      };
+      const cls = styles[state.toast.type] || styles.info;
+      return `
+        <div class="fixed bottom-5 right-5 z-50 max-w-sm px-4 py-3 rounded-2xl shadow-lg text-xs sm:text-sm font-medium ${cls}">
+          ${escapeHtml(state.toast.message)}
+        </div>
+      `;
+    }
+
+    function render() {
+      const root = document.getElementById('app');
+      if (!root) return;
+
+      if (!state.authChecked || state.isLoading) {
+        root.innerHTML = `
+          <div class="flex-1 flex flex-col items-center justify-center px-4 py-16 text-center space-y-3">
+            <div class="w-9 h-9 rounded-full border-4 border-[#FF6F61]/30 border-t-[#FF6F61] animate-spin"></div>
+            <p class="text-sm font-semibold text-slate-700">Connecting to Complaints Portal...</p>
+            <p class="text-xs text-slate-400">Loading authentication &amp; Supabase data</p>
+          </div>
+          ${renderToast()}
+        `;
+        attachEventListeners();
+        return;
+      }
+
+      if (!state.authUser) {
+        root.innerHTML = `${renderGoogleLoginScreen()}${renderToast()}`;
+        attachEventListeners();
+        return;
+      }
+
+      let mainBody = '';
+      if (state.accessPendingMapping) {
+        mainBody = renderAccessPendingScreen();
+      } else if (state.activeRole === 'Operations') {
+        mainBody = renderOperationsView();
+      } else if (state.activeRole === 'Complaints Team') {
+        mainBody = renderComplaintsTeamView();
+      } else if (state.activeRole === 'Central Operations') {
+        mainBody = renderCentralOpsDashboard();
+      } else if (state.activeRole === 'Admin') {
+        mainBody = renderAdminView();
+      }
+
+      root.innerHTML = `
+        ${renderTopHeader()}
+        <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-4">
+          ${
+            state.errorBanner
+              ? `
+            <div class="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-xs sm:text-sm text-rose-800 flex items-center justify-between gap-3">
+              <span><strong>Error:</strong> ${escapeHtml(state.errorBanner)}</span>
+              <button type="button" data-action="dismiss-error" class="font-bold underline cursor-pointer">Dismiss</button>
+            </div>
+          `
+              : ''
+          }
+          ${mainBody}
+        </main>
+        ${renderComplaintModal()}
+        ${renderToast()}
+      `;
+
+      attachEventListeners();
+    }
+
+    // =========================================================================
+    // 10. EVENT LISTENERS
+    // =========================================================================
+    function attachEventListeners() {
+      document.querySelectorAll('[data-action="google-sign-in"]').forEach((el) => {
+        el.addEventListener('click', handleGoogleSignIn);
+      });
+      document.querySelectorAll('[data-action="sign-out"]').forEach((el) => {
+        el.addEventListener('click', handleSignOut);
+      });
+      document.querySelectorAll('[data-action="refresh-mapping"]').forEach((el) => {
+        el.addEventListener('click', checkAuthAndMapping);
+      });
+      document.querySelectorAll('[data-action="refresh-data"]').forEach((el) => {
+        el.addEventListener('click', async () => {
+          state.isLoading = true;
+          render();
+          try {
+            await loadAllPortalData();
+            showToast('Refreshed data from Supabase.', 'info');
+          } catch (err) {
+            setErrorBanner(err.message);
+          } finally {
+            state.isLoading = false;
+            render();
+          }
+        });
+      });
+
+      document.querySelectorAll('[data-action="dismiss-error"]').forEach((el) => {
+        el.addEventListener('click', () => setErrorBanner(null));
+      });
+
+      // Role dropdown & switcher
+      document.querySelectorAll('[data-action="toggle-role-dropdown"]').forEach((el) => {
+        el.addEventListener('click', (e) => {
+          e.stopPropagation();
+          state.roleDropdownOpen = !state.roleDropdownOpen;
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-action="select-role"]').forEach((el) => {
+        el.addEventListener('click', async () => {
+          const role = el.getAttribute('data-role');
+          state.activeRole = role;
+          state.accessPendingMapping = false;
+          state.roleDropdownOpen = false;
+          state.selectedTicketId = null;
+          if (role === 'Admin') {
+            await loadAdminUserMappings();
+          }
+          render();
+        });
+      });
+
+      const facSwitcher = document.getElementById('facilitySwitcher');
+      if (facSwitcher) {
+        facSwitcher.addEventListener('change', (e) => {
+          state.activeFacility = e.target.value;
+          state.selectedTicketId = null;
+          showToast(`Active facility set to ${state.activeFacility}.`, 'info');
+          render();
+        });
+      }
+
+      document.querySelectorAll('[data-action="ops-filter-tab"]').forEach((el) => {
+        el.addEventListener('click', () => {
+          state.opsFilterTab = el.getAttribute('data-tab');
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-action="toggle-ticket-detail"]').forEach((el) => {
+        el.addEventListener('click', (e) => {
+          if (e.target.closest('button, input, select, textarea, label')) return;
+          const id = el.getAttribute('data-id');
+          state.selectedTicketId = state.selectedTicketId === id ? null : id;
+          render();
+        });
+      });
+
+      // Complaint Modal
+      document.querySelectorAll('[data-action="open-new-complaint"]').forEach((el) => {
+        el.addEventListener('click', () => {
+          state.editingTicketId = null;
+          state.selectedVideoFile = null;
+          state.selectedImageFile = null;
+          state.newComplaintModalOpen = true;
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-action="edit-ticket"]').forEach((el) => {
+        el.addEventListener('click', () => {
+          const id = el.getAttribute('data-id');
+          const t = state.tickets.find((x) => x.id === id);
+          if (!t || !canOperationsModify(t)) {
+            showToast('Ticket is locked after verdict assignment.', 'error');
+            return;
+          }
+          state.editingTicketId = id;
+          state.selectedVideoFile = null;
+          state.selectedImageFile = null;
+          state.newComplaintModalOpen = true;
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-action="close-complaint-modal"]').forEach((el) => {
+        el.addEventListener('click', () => {
+          state.newComplaintModalOpen = false;
+          state.editingTicketId = null;
+          state.selectedVideoFile = null;
+          state.selectedImageFile = null;
+          render();
+        });
+      });
+
+      const srcTypeSel = document.getElementById('cmpSourceNodeType');
+      if (srcTypeSel) {
+        srcTypeSel.addEventListener('change', () => {
+          const typeVal = srcTypeSel.value;
+          const srcFacSel = document.getElementById('cmpSourceFacilityCode');
+          const matching = state.facilities.filter((f) => f.node_type_name === typeVal);
+          const list = matching.length > 0 ? matching : state.facilities;
+          if (srcFacSel) {
+            srcFacSel.innerHTML = list
+              .map((f) => `<option value="${escapeHtml(f.facility_code)}">${escapeHtml(f.facility_code)} — ${escapeHtml(f.facility_name)}</option>`)
+              .join('');
+          }
+        });
+      }
+
+      const destTypeSel = document.getElementById('cmpDestNodeType');
+      if (destTypeSel) {
+        destTypeSel.addEventListener('change', () => {
+          const typeVal = destTypeSel.value;
+          const destFacSel = document.getElementById('cmpDestFacilityCode');
+          const matching = state.facilities.filter((f) => f.node_type_name === typeVal);
+          const list = matching.length > 0 ? matching : state.facilities;
+          if (destFacSel) {
+            destFacSel.innerHTML = list
+              .map((f) => `<option value="${escapeHtml(f.facility_code)}">${escapeHtml(f.facility_code)} — ${escapeHtml(f.facility_name)}</option>`)
+              .join('');
+          }
+        });
+      }
+
+      const vidInput = document.getElementById('cmpVideoInput');
+      if (vidInput) {
+        vidInput.addEventListener('change', (e) => {
+          state.selectedVideoFile = e.target.files?.[0] || null;
+          render();
+        });
+      }
+
+      const imgInput = document.getElementById('cmpImageInput');
+      if (imgInput) {
+        imgInput.addEventListener('change', (e) => {
+          state.selectedImageFile = e.target.files?.[0] || null;
+          render();
+        });
+      }
+
+      const cmpForm = document.getElementById('complaintForm');
+      if (cmpForm) {
+        cmpForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const checkedIssues = Array.from(
+            document.querySelectorAll('input[name="cmpIssueTypes"]:checked')
+          ).map((cb) => cb.value);
+
+          await handleSaveComplaint(
+            {
+              consignmentNumber: document.getElementById('cmpConsignment')?.value || '',
+              prNumber: document.getElementById('cmpPrNumber')?.value || '',
+              sourceNodeType: document.getElementById('cmpSourceNodeType')?.value || '',
+              sourceFacilityCode: document.getElementById('cmpSourceFacilityCode')?.value || '',
+              destinationNodeType: document.getElementById('cmpDestNodeType')?.value || '',
+              destinationFacilityCode: document.getElementById('cmpDestFacilityCode')?.value || '',
+              issueTypes: checkedIssues,
+              skuDetails: document.getElementById('cmpSkuDetails')?.value || '',
+              notes: document.getElementById('cmpNotes')?.value || '',
+            },
+            state.editingTicketId
+          );
+        });
+      }
+
+      // Operations & Complaints Team workflow buttons
+      document.querySelectorAll('[data-action="delete-ticket"]').forEach((el) => {
+        el.addEventListener('click', () => handleDeleteTicket(el.getAttribute('data-id'), false));
+      });
+
+      document.querySelectorAll('[data-action="mark-action-done"]').forEach((el) => {
+        el.addEventListener('click', () => handleMarkActionDone(el.getAttribute('data-id')));
+      });
+
+      document.querySelectorAll('[data-action="confirm-closure"]').forEach((el) => {
+        el.addEventListener('click', () => handleConfirmClosure(el.getAttribute('data-id')));
+      });
+
+      document.querySelectorAll('[data-action="reject-not-done"]').forEach((el) => {
+        el.addEventListener('click', () => {
+          const id = el.getAttribute('data-id');
+          const reasonInput = document.getElementById(`rejectReason_${id}`);
+          handleRejectNotDone(id, reasonInput ? reasonInput.value : '');
+        });
+      });
+
+      document.querySelectorAll('[data-action="assign-verdict"]').forEach((el) => {
+        el.addEventListener('click', () =>
+          handleAssignVerdict(el.getAttribute('data-id'), el.getAttribute('data-verdict'))
+        );
+      });
+
+      document.querySelectorAll('[data-action="send-back-details"]').forEach((el) => {
+        el.addEventListener('click', () => {
+          const id = el.getAttribute('data-id');
+          const commentInput = document.getElementById(`clarifyComment_${id}`);
+          handleSendBackForDetails(id, commentInput ? commentInput.value : '');
+        });
+      });
+
+      // Shared filters
+      const cNodeType = document.querySelector('[data-action="central-filter-nodetype"]');
+      if (cNodeType) {
+        cNodeType.addEventListener('change', (e) => {
+          state.centralNodeType = e.target.value;
+          render();
+        });
+      }
+      const cFac = document.querySelector('[data-action="central-filter-facility"]');
+      if (cFac) {
+        cFac.addEventListener('change', (e) => {
+          state.centralFacilityCode = e.target.value;
+          render();
+        });
+      }
+      const cFrom = document.querySelector('[data-action="central-filter-from"]');
+      if (cFrom) {
+        cFrom.addEventListener('change', (e) => {
+          state.centralDateFrom = e.target.value;
+          render();
+        });
+      }
+      const cTo = document.querySelector('[data-action="central-filter-to"]');
+      if (cTo) {
+        cTo.addEventListener('change', (e) => {
+          state.centralDateTo = e.target.value;
+          render();
+        });
+      }
+      document.querySelectorAll('[data-action="central-reset-filters"]').forEach((el) => {
+        el.addEventListener('click', () => {
+          state.centralNodeType = 'ALL';
+          state.centralFacilityCode = 'ALL';
+          state.centralDateFrom = '';
+          state.centralDateTo = '';
+          render();
+        });
+      });
+
+      // Admin actions persisted to Supabase
+      document.querySelectorAll('[data-action="download-csv-template"]').forEach((el) => {
+        el.addEventListener('click', () => {
+          const csvContent = [
+            'full_name,email,role,facility_codes',
+            'Arjun Kapoor,arjun.kapoor@1mg.com,Operations,"RET-GGN-01|ZPDS-GGN-02"',
+            'Neha Gupta,neha.gupta@1mg.com,Complaints Team,""',
+            'Devika Rao,devika.rao@1mg.com,Central Operations,""',
+          ].join('\n');
+          const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = 'user_access_mappings_template.csv';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+          showToast('Downloaded CSV template.', 'success');
+        });
+      });
+
+      const csvUploadInput = document.querySelector('[data-action="upload-csv-preview"]');
+      if (csvUploadInput) {
+        csvUploadInput.addEventListener('change', (e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = (ev) => {
+            const text = String(ev.target?.result || '');
+            const lines = text
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean);
+            if (lines.length <= 1) {
+              showToast('CSV appears empty or missing rows.', 'error');
+              return;
+            }
+            const parsed = lines.slice(1).map((line) => {
+              const parts = line.match(/(".*?"|[^",\s]+)(?=\s*,|\s*$)/g) || line.split(',');
+              const clean = (s) => (s || '').replace(/^"|"$/g, '').trim();
+              const fullName = clean(parts[0]) || 'Imported User';
+              const email = clean(parts[1]).toLowerCase();
+              const roleRaw = clean(parts[2]);
+              const role = ROLES.includes(roleRaw) ? roleRaw : 'Operations';
+              const facRaw = clean(parts[3]);
+              const facilityCodes = facRaw
+                ? facRaw.split(/[|;]/).map((x) => x.trim()).filter(Boolean)
+                : [];
+              return { full_name: fullName, email, roles: [role], facility_codes: facilityCodes, is_active: true };
+            });
+
+            state.csvFileName = file.name;
+            state.csvPreviewRows = parsed;
+            render();
+          };
+          reader.readAsText(file);
+        });
+      }
+
+      document.querySelectorAll('[data-action="apply-csv-preview"]').forEach((el) => {
+        el.addEventListener('click', async () => {
+          if (!supabaseClient) return;
+          const invalidRow = state.csvPreviewRows.find((r) => !isValid1mgEmail(r.email));
+          if (invalidRow) {
+            showToast(`Invalid email "${invalidRow.email}": All emails must end with @1mg.com.`, 'error');
+            return;
+          }
+          const { error } = await supabaseClient
+            .from('user_access_mappings')
+            .upsert(state.csvPreviewRows, { onConflict: 'email' });
+          if (error) {
+            showToast(`Bulk mapping failed: ${error.message}`, 'error');
+            return;
+          }
+          state.csvPreviewRows = [];
+          state.csvFileName = '';
+          await loadAdminUserMappings();
+          showToast('Saved CSV mappings to Supabase.', 'success');
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-action="clear-csv-preview"]').forEach((el) => {
+        el.addEventListener('click', () => {
+          state.csvPreviewRows = [];
+          state.csvFileName = '';
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-action="admin-add-mapping"]').forEach((el) => {
+        el.addEventListener('click', async () => {
+          if (!supabaseClient) return;
+          const fullName = (document.getElementById('adminMapName')?.value || '').trim();
+          const email = (document.getElementById('adminMapEmail')?.value || '').trim().toLowerCase();
+          const role = document.getElementById('adminMapRole')?.value || 'Operations';
+          const fac = document.getElementById('adminMapFacility')?.value || '';
+
+          if (!email) {
+            showToast('Email is required.', 'error');
+            return;
+          }
+          if (!isValid1mgEmail(email)) {
+            showToast('Email must end with @1mg.com.', 'error');
+            return;
+          }
+
+          const { error } = await supabaseClient
+            .from('user_access_mappings')
+            .upsert(
+              {
+                email,
+                full_name: fullName || null,
+                roles: [role],
+                facility_codes: role === 'Operations' && fac ? [fac] : [],
+                is_active: true,
+              },
+              { onConflict: 'email' }
+            );
+
+          if (error) {
+            showToast(`Failed to save mapping: ${error.message}`, 'error');
+            return;
+          }
+
+          state.newMappingName = '';
+          state.newMappingEmail = '';
+          await loadAdminUserMappings();
+          showToast(`Saved mapping for ${email}.`, 'success');
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-action="admin-edit-user-role"]').forEach((el) => {
+        el.addEventListener('change', async (e) => {
+          if (!supabaseClient) return;
+          const uid = el.getAttribute('data-userid');
+          const nextRole = e.target.value;
+          const { error } = await supabaseClient
+            .from('user_access_mappings')
+            .update({ roles: [nextRole] })
+            .eq('id', uid);
+          if (error) {
+            showToast(`Role update failed: ${error.message}`, 'error');
+            return;
+          }
+          await loadAdminUserMappings();
+          showToast(`Updated role to ${nextRole}.`, 'success');
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-action="admin-add-nodetype"]').forEach((el) => {
+        el.addEventListener('click', async () => {
+          if (!supabaseClient) return;
+          const val = (document.getElementById('newNodeTypeInput')?.value || '').trim();
+          if (!val) return;
+          const { error } = await supabaseClient
+            .from('node_types')
+            .upsert({ name: val, is_active: true }, { onConflict: 'name' });
+          if (error) {
+            showToast(`Failed to add node type: ${error.message}`, 'error');
+            return;
+          }
+          state.newNodeTypeInput = '';
+          await loadAllPortalData();
+          showToast(`Added node type "${val}".`, 'success');
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-action="admin-add-issuetype"]').forEach((el) => {
+        el.addEventListener('click', async () => {
+          if (!supabaseClient) return;
+          const val = (document.getElementById('newIssueTypeInput')?.value || '').trim();
+          if (!val) return;
+          const { error } = await supabaseClient
+            .from('issue_types')
+            .upsert({ name: val, is_active: true }, { onConflict: 'name' });
+          if (error) {
+            showToast(`Failed to add issue type: ${error.message}`, 'error');
+            return;
+          }
+          state.newIssueTypeInput = '';
+          await loadAllPortalData();
+          showToast(`Added issue type "${val}".`, 'success');
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-action="admin-add-facility"]').forEach((el) => {
+        el.addEventListener('click', async () => {
+          if (!supabaseClient) return;
+          const code = (document.getElementById('newFacCodeInput')?.value || '').trim().toUpperCase();
+          const typeName = document.getElementById('newFacTypeInput')?.value || '';
+          const name = (document.getElementById('newFacNameInput')?.value || '').trim();
+          const city = (document.getElementById('newFacCityInput')?.value || '').trim() || null;
+
+          if (!code || !name || !typeName) {
+            showToast('Facility Code, Node Type, and Facility Name are required.', 'error');
+            return;
+          }
+
+          const nodeTypeObj = state.nodeTypes.find(
+            (nt) => (typeof nt === 'string' ? nt : nt.name) === typeName
+          );
+          if (!nodeTypeObj || !nodeTypeObj.id) {
+            showToast('Selected node type ID not found.', 'error');
+            return;
+          }
+
+          const { error } = await supabaseClient.from('nodes').insert({
+            node_type_id: nodeTypeObj.id,
+            facility_code: code,
+            facility_name: name,
+            city,
+            is_active: true,
+          });
+
+          if (error) {
+            showToast(`Failed to add facility: ${error.message}`, 'error');
+            return;
+          }
+
+          state.newFacCodeInput = '';
+          state.newFacNameInput = '';
+          state.newFacCityInput = '';
+          await loadAllPortalData();
+          showToast(`Added facility ${code}.`, 'success');
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-action="admin-override-delete"]').forEach((el) => {
+        el.addEventListener('click', () => handleDeleteTicket(el.getAttribute('data-id'), true));
+      });
+    }
+
+    document.addEventListener('click', () => {
+      if (state.roleDropdownOpen) {
+        state.roleDropdownOpen = false;
+        render();
+      }
+    });
+
+    if (supabaseClient) {
+      supabaseClient.auth.onAuthStateChange(async (_event, session) => {
+        const nextUser = session?.user || null;
+        if (nextUser?.id !== state.authUser?.id || nextUser?.email !== state.authUser?.email) {
+          state.authUser = nextUser;
+          await checkAuthAndMapping();
+        }
+      });
+    }
+
+    window.addEventListener('DOMContentLoaded', async () => {
+      if (supabaseClient) {
+        await supabaseClient.auth.getSession();
+      }
+      await checkAuthAndMapping();
+    });
+  </script>
+</body>
+</html>
